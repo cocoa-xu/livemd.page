@@ -10,6 +10,6 @@
   },
   "dependencies": {
     "fzstd": "^0.1.1",
-    "unkernel": "https://github.com/cocoa-xu/unkernel/releases/download/v0.3.0-261216-49aaa05/unkernel.tgz"
+    "unkernel": "https://github.com/cocoa-xu/unkernel/releases/download/v0.3.0-261216-7d5a86f/unkernel.tgz"
   }
 }

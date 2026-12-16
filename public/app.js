@@ -1476,6 +1476,7 @@ function broadcastHostState() {
 }
 
 async function startAsPeer() {
+  if (tabRole === "host") return;
   tabRole = "peer";
   fetchAppVersion().then((v) => {
     if (v?.appVersion) {
@@ -1588,23 +1589,43 @@ async function electTabRoleAndBoot() {
     return;
   }
 
-  let acquired = false;
-  navigator.locks.request(LOCK_NAME, { ifAvailable: true }, async (lock) => {
-    if (!lock) return;
-    acquired = true;
-    await new Promise((resolve) => {
-      releaseHostLock = resolve;
-      startAsHost({ fresh: false });
+  const tryAcquireHostLock = () =>
+    new Promise((resolveDecision) => {
+      navigator.locks.request(LOCK_NAME, { ifAvailable: true }, async (lock) => {
+        if (!lock) {
+          resolveDecision(false);
+          return;
+        }
+        resolveDecision(true);
+        await new Promise((release) => {
+          releaseHostLock = release;
+          startAsHost({ fresh: false });
+        });
+      });
     });
-  });
 
-  // Yield briefly so the ifAvailable callback resolves synchronously/microtask
-  await new Promise((r) => setTimeout(r, 40));
-  if (!acquired) {
+  let isHost = await tryAcquireHostLock();
+  // On Safari/WebKit reloads, the previous page's Web Lock can take a moment to release.
+  // If no live Host tab answers the Service Worker bridge, retry briefly before entering Peer mode.
+  for (let attempt = 0; !isHost && attempt < 3; attempt++) {
+    const q = await queryBridgeHost();
+    if (q.hasHost) break;
+    await new Promise((r) => setTimeout(r, 300));
+    isHost = await tryAcquireHostLock();
+  }
+
+  if (!isHost) {
     queueStandbyHostFailover();
     await startAsPeer();
   }
 }
+
+window.addEventListener("pagehide", () => {
+  if (tabRole === "host" && releaseHostLock) {
+    try { releaseHostLock(); } catch {}
+    releaseHostLock = null;
+  }
+});
 
 // ---------- Suspend, Reboot & Non-Intrusive Update Checks ----------
 function getCurrentLivebookRoute() {
