@@ -122,6 +122,7 @@ export function createP2pHost({
   appSlug = "",
   allowSource = false,
   getCurrentRoute = () => "/",
+  onServerDown = null,
   onStateChange = () => {},
   onJoinRequest = () => {},
   onError = () => {},
@@ -295,7 +296,8 @@ export function createP2pHost({
           body: bodyBytes && bodyBytes.byteLength > 0 ? bodyBytes : null,
         },
         peer.cookieJar,
-        hostHeader
+        hostHeader,
+        { onServerDown }
       );
       if (!peer.mux?.isOpen()) return;
       const hasBody = res.body && res.body.byteLength > 0;
@@ -368,7 +370,8 @@ export function createP2pHost({
       msg.origin || location.origin,
       peer.cookieJar,
       mc.port2,
-      hostHeader
+      hostHeader,
+      { onServerDown }
     );
   }
 

@@ -268,10 +268,12 @@ async function guestHttpRequestOnce(vm, port, req, cookieJar, hostHeader = "127.
   }
 }
 
-export async function guestHttpRequest(vm, port, req, cookieJar, hostHeader = "127.0.0.1:8080") {
+export async function guestHttpRequest(vm, port, req, cookieJar, hostHeader = "127.0.0.1:8080", opts = {}) {
   const method = (req.method || "GET").toUpperCase();
   const idempotent = method === "GET" || method === "HEAD";
-  const maxAttempts = idempotent ? 4 : 1;
+  const maxAttempts = idempotent ? 4 : 2;
+  const onServerDown = typeof opts.onServerDown === "function" ? opts.onServerDown : null;
+  let recoveredOnce = false;
   let lastErr;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
@@ -279,14 +281,21 @@ export async function guestHttpRequest(vm, port, req, cookieJar, hostHeader = "1
     } catch (err) {
       lastErr = err;
       const msg = String(err?.message || err);
+      const isConnRefused = msg.includes("ECONNREFUSED") || msg.includes("Connection refused");
+      if (isConnRefused && onServerDown && !recoveredOnce) {
+        recoveredOnce = true;
+        try {
+          await onServerDown();
+          continue;
+        } catch {}
+      }
       const retryable =
+        isConnRefused ||
         msg.includes("Guest closed connection before HTTP response headers") ||
-        msg.includes("ECONNREFUSED") ||
-        msg.includes("Connection refused") ||
         msg.includes("Unexpected EOF") ||
         msg.includes("reset") ||
         msg.includes("closed");
-      if (!idempotent || !retryable || attempt + 1 >= maxAttempts) throw err;
+      if ((!idempotent && !isConnRefused) || !retryable || attempt + 1 >= maxAttempts) throw err;
       await new Promise((r) => setTimeout(r, 200 * (attempt + 1)));
     }
   }
@@ -356,8 +365,34 @@ async function readServerWsFrame(sb) {
   return { fin, opcode, payload };
 }
 
-export async function openGuestWebSocket(vm, port, path, protocols, origin, cookieJar, clientPort, hostHeader) {
-  const sock = await vm.connect(port);
+export async function openGuestWebSocket(vm, port, path, protocols, origin, cookieJar, clientPort, hostHeader, opts = {}) {
+  const onServerDown = typeof opts.onServerDown === "function" ? opts.onServerDown : null;
+  let sock;
+  try {
+    sock = await vm.connect(port);
+  } catch (err) {
+    const msg = String(err?.message || err);
+    if ((msg.includes("ECONNREFUSED") || msg.includes("Connection refused")) && onServerDown) {
+      try {
+        await onServerDown();
+        sock = await vm.connect(port);
+      } catch (retryErr) {
+        try {
+          clientPort.postMessage({ type: "error", message: String(retryErr?.message || retryErr) });
+          clientPort.postMessage({ type: "close", code: 1006, reason: String(retryErr?.message || retryErr), wasClean: false });
+          clientPort.close();
+        } catch {}
+        return;
+      }
+    } else {
+      try {
+        clientPort.postMessage({ type: "error", message: msg });
+        clientPort.postMessage({ type: "close", code: 1006, reason: msg, wasClean: false });
+        clientPort.close();
+      } catch {}
+      return;
+    }
+  }
   const writer = sock.writable.getWriter();
   const sb = new StreamBuffer(sock.readable.getReader());
   const utf8Dec = new TextDecoder();
@@ -552,6 +587,7 @@ export function createLivebookHostBridge({
   swUrl = "/sw.js",
   shimSourceUrl = "/bridge/ws_shim.js",
   onRpc = null,
+  onServerDown = null,
 }) {
   const cookieJar = new CookieJar();
   const hostHeader = typeof location !== "undefined" ? location.host : `127.0.0.1:${port}`;
@@ -576,7 +612,7 @@ export function createLivebookHostBridge({
       if (!replyPort) return;
       try {
         const targetPort = msg.path && msg.path.startsWith("/iframe/") ? iframePort : port;
-        const res = await guestHttpRequest(vm, targetPort, msg, cookieJar, hostHeader);
+        const res = await guestHttpRequest(vm, targetPort, msg, cookieJar, hostHeader, { onServerDown });
         const bodyBuf = res.body.buffer.slice(res.body.byteOffset, res.body.byteOffset + res.body.byteLength);
         replyPort.postMessage(
           { status: res.status, statusText: res.statusText, headers: res.headers, body: bodyBuf },
@@ -591,7 +627,7 @@ export function createLivebookHostBridge({
     if (msg.type === "livebook-ws-open") {
       const clientPort = event.ports[0];
       if (!clientPort) return;
-      openGuestWebSocket(vm, port, msg.path, msg.protocols, msg.origin, cookieJar, clientPort, hostHeader);
+      openGuestWebSocket(vm, port, msg.path, msg.protocols, msg.origin, cookieJar, clientPort, hostHeader, { onServerDown });
       return;
     }
 
@@ -608,7 +644,7 @@ export function createLivebookHostBridge({
     if (!msg || msg.type !== "livebook-ws-open") return;
     const clientPort = event.ports[0];
     if (!clientPort) return;
-    openGuestWebSocket(vm, port, msg.path, msg.protocols, msg.origin, cookieJar, clientPort, hostHeader);
+    openGuestWebSocket(vm, port, msg.path, msg.protocols, msg.origin, cookieJar, clientPort, hostHeader, { onServerDown });
   };
 
   async function registerAsHost() {

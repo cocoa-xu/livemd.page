@@ -984,6 +984,17 @@ function buildKernelOptions({ manifest, cpus, restoreSnap = null }) {
   };
 }
 
+const ENABLE_ZRAM_SWAP_CMD =
+  'if [ -w /sys/block/zram0/disksize ] && [ "$(cat /sys/block/zram0/disksize 2>/dev/null)" = "0" ]; then\n' +
+  '  echo zstd > /sys/block/zram0/comp_algorithm 2>/dev/null || echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true\n' +
+  '  echo 1073741824 > /sys/block/zram0/disksize 2>/dev/null && mkswap /dev/zram0 >/dev/null 2>&1 && swapon /dev/zram0 2>/dev/null || true\n' +
+  'fi\n';
+
+const PROTECT_LIVEBOOK_OOM_CMD =
+  'for pid in $(pgrep -x beam.smp 2>/dev/null); do\n' +
+  '  echo -300 > "/proc/$pid/oom_score_adj" 2>/dev/null || true\n' +
+  'done\n';
+
 const LIVEBOOK_STOP_CMD =
   'if [ -f /tmp/livebook-sup.pid ]; then\n' +
   '  kill "$(cat /tmp/livebook-sup.pid)" 2>/dev/null || true\n' +
@@ -1067,7 +1078,8 @@ async function mountOpfsDrivesAfterPreboot() {
         'mkdir -p /home/user/imported /home/user/.livebook\n' +
         'if [ -L /workspace/my-files ] || [ ! -e /workspace/my-files ]; then ln -sfn /home/user /workspace/my-files; fi\n' +
         'ln -sfn /home/user /my-files\n' +
-        'if [ -s /home/user/.livebook/storage.ets ]; then echo "HAS_LIVEBOOK_DATA"; fi\n',
+        ENABLE_ZRAM_SWAP_CMD +
+        PROTECT_LIVEBOOK_OOM_CMD,
     ],
     { user: "root" }
   );
@@ -1080,7 +1092,35 @@ async function mountOpfsDrivesAfterPreboot() {
     metrics.personalPersistent = false;
     metrics.personalStorageState = "Memory (/home/user)";
   }
-  return { hasSavedLivebookData: (mnt.stdout || "").includes("HAS_LIVEBOOK_DATA") };
+}
+
+let livebookRecoveryPromise = null;
+async function ensureLivebookRunning() {
+  if (tabRole !== "host" || !vm || !vmReady || vmSuspended || suspendInProgress) {
+    throw new Error("VM is not active");
+  }
+  if (livebookRecoveryPromise) return livebookRecoveryPromise;
+  livebookRecoveryPromise = (async () => {
+    try {
+      const r = await vm.fetch("http://127.0.0.1:8080/public/health");
+      if (r.status === 200) return true;
+    } catch {}
+
+    setTopStatus("busy", "Restarting Livebook...");
+    const res = await vm.exec("sh", ["-c", LIVEBOOK_STOP_CMD + LIVEBOOK_START_CMD], { user: "root" });
+    if ((res.exitCode ?? res.code) !== 0) {
+      throw new Error(`Livebook restart failed: ${res.stderr || res.stdout}`);
+    }
+    await waitForLivebookHealth(45000);
+    await vm.exec("sh", ["-c", PROTECT_LIVEBOOK_OOM_CMD], { user: "root" }).catch(() => {});
+    livebookReady = true;
+    setTopStatus("ready", `Host, ${metrics.cpus} vCPUs`);
+    showToast("Livebook recovered", "Livebook server restarted automatically.", { durationMs: 3500 });
+    return true;
+  })().finally(() => {
+    livebookRecoveryPromise = null;
+  });
+  return livebookRecoveryPromise;
 }
 
 async function tryPublicPrebootRestore(manifest) {
@@ -1124,7 +1164,7 @@ async function tryPublicPrebootRestore(manifest) {
     );
     const vmMs = Math.round(performance.now() - tVm);
 
-    const { hasSavedLivebookData } = await mountOpfsDrivesAfterPreboot();
+    await mountOpfsDrivesAfterPreboot();
     vmReady = true;
     metrics.cpus = vm.stats()?.cpus || configuredCpus;
 
@@ -1133,26 +1173,16 @@ async function tryPublicPrebootRestore(manifest) {
       await hostWriteFileBytes(WELCOME_PATH, new TextEncoder().encode(WELCOME_LIVEMD));
     }
 
-    if (hasSavedLivebookData) {
-      // Returning user has Hubs/Secrets in /home/user/.livebook/storage.ets: stop the preboot
-      // BEAM cleanly (never pkill -f, which would kill sh -c itself!) and start a fresh server.
-      setBootHeadline("Loading saved Livebook workspace...");
-      logBoot("Detected saved Livebook data on /home/user, reloading Livebook cleanly...");
-      const restartRes = await vm.exec("sh", ["-c", LIVEBOOK_STOP_CMD + LIVEBOOK_START_CMD], { user: "root" });
-      if ((restartRes.exitCode ?? restartRes.code) !== 0) {
-        throw new Error(`Livebook reload failed: ${restartRes.stderr || restartRes.stdout}`);
-      }
-    }
-
     hostBridge = createLivebookHostBridge({
       vm,
       port: 8080,
       iframePort: 8081,
       transport: livebookTransport,
       onRpc: handleIncomingRpcFromPeer,
+      onServerDown: ensureLivebookRunning,
     });
     await hostBridge.registerAsHost();
-    await waitForLivebookHealth(hasSavedLivebookData ? 45000 : 12000);
+    await waitForLivebookHealth(12000);
     livebookReady = true;
 
     const totalMs = Math.round(performance.now() - tStart);
@@ -1245,6 +1275,7 @@ async function startAsHost({ fresh = false } = {}) {
         metrics.storageState = "OPFS (resumed)";
         logBoot(`Resumed VM in ${Math.round(performance.now() - t0)} ms`);
 
+        await vm.exec("sh", ["-c", ENABLE_ZRAM_SWAP_CMD + PROTECT_LIVEBOOK_OOM_CMD], { user: "root" }).catch(() => {});
         await hostRefreshDriveStats();
         hostBridge = createLivebookHostBridge({
           vm,
@@ -1252,9 +1283,14 @@ async function startAsHost({ fresh = false } = {}) {
           iframePort: 8081,
           transport: livebookTransport,
           onRpc: handleIncomingRpcFromPeer,
+          onServerDown: ensureLivebookRunning,
         });
         await hostBridge.registerAsHost();
-        await waitForLivebookHealth(20000);
+        try {
+          await waitForLivebookHealth(10000);
+        } catch {
+          await ensureLivebookRunning();
+        }
         livebookReady = true;
 
         setTopStatus("ready", `Host, ${metrics.cpus} vCPUs`);
@@ -1358,7 +1394,8 @@ async function startAsHost({ fresh = false } = {}) {
         'export PYTHONX_DL_PATH="/opt/livemd/python/lib/libpython3.13.so"\n' +
         'export PYTHONX_HOME="/opt/livemd/python"\n' +
         'export PYTHONX_EXECUTABLE="/opt/livemd/python/bin/python3.13"\n' +
-        'EOF\n',
+        'EOF\n' +
+        ENABLE_ZRAM_SWAP_CMD,
     ],
     { user: "root" }
   );
@@ -1396,6 +1433,7 @@ async function startAsHost({ fresh = false } = {}) {
     iframePort: 8081,
     transport: livebookTransport,
     onRpc: handleIncomingRpcFromPeer,
+    onServerDown: ensureLivebookRunning,
   });
   await hostBridge.registerAsHost();
 
@@ -1413,6 +1451,7 @@ async function startAsHost({ fresh = false } = {}) {
     return;
   }
 
+  await vm.exec("sh", ["-c", PROTECT_LIVEBOOK_OOM_CMD], { user: "root" }).catch(() => {});
   livebookReady = true;
   logBoot(`Livebook ready in ${((performance.now() - tLb) / 1000).toFixed(2)}s`);
   setTopStatus("ready", `Host, ${metrics.cpus} vCPUs`);
@@ -2633,6 +2672,7 @@ async function startLiveSharing() {
       appSlug,
       allowSource,
       getCurrentRoute: getCurrentLivebookRoute,
+      onServerDown: ensureLivebookRunning,
       onStateChange: (st) => {
         p2pHostState = st;
         renderShareModalState();

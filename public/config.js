@@ -53,7 +53,7 @@ const joinKeyB64 = (hashParams.get("key") || "").trim();
 
 export const RUNTIME_CONFIG = {
   isLocal: local,
-  imageVersion: "0.2.7",
+  imageVersion: "0.2.8",
   imagesBase,
   manifestUrl,
   distros: {
