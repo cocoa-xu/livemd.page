@@ -1,0 +1,14 @@
+node_modules/
+.wrangler/
+.dev.vars
+wrangler.toml
+.DS_Store
+
+# Generated during build (npm run build)
+public/unkernel/
+
+# Large runtime images hosted separately on R2
+public/distros/
+*.erofs
+*.wasm
+*.wasm.gz

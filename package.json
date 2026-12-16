@@ -1,0 +1,14 @@
+{
+  "name": "livemd-page",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Run Livebook (.livemd), Elixir, Kino, and Pythonx directly in your browser on WebAssembly Linux.",
+  "scripts": {
+    "build": "node scripts/prepare_pages.mjs",
+    "dev": "node scripts/dev_server.mjs"
+  },
+  "dependencies": {
+    "unkernel": "0.3.0-261211-8c60aa6"
+  }
+}

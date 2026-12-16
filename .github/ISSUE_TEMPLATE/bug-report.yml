@@ -1,0 +1,24 @@
+name: Bug Report
+description: Report an issue with livemd.page, multi-tab VM sharing, OPFS drive, or URL loading.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the problem and steps to reproduce it.
+    validations:
+      required: true
+  - type: input
+    id: notebook_url
+    attributes:
+      label: Notebook URL (optional)
+      placeholder: https://github.com/owner/repo/blob/main/example.livemd
+  - type: input
+    id: environment
+    attributes:
+      label: Browser and OS
+      placeholder: Chrome 145 on macOS 15
+    validations:
+      required: true
