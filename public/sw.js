@@ -483,10 +483,75 @@ async function handleLivebookFetch(event, request, url) {
   }
 
   if (reply.error) {
-    return new Response(`Livebook guest error: ${reply.error}`, {
+    const accept = (request.headers.get("accept") || "").toLowerCase();
+    const wantsHtml = request.mode === "navigate" || accept.includes("text/html");
+    if (!wantsHtml) {
+      return new Response(`Livebook guest error: ${reply.error}`, {
+        status: 502,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cross-Origin-Embedder-Policy": "require-corp",
+          "Cross-Origin-Resource-Policy": "same-origin",
+        },
+      });
+    }
+
+    let isOtherTabHost = false;
+    if (!isP2p) {
+      try {
+        const allWins = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+        const appTabs = allWins.filter((w) => {
+          try { return !new URL(w.url).pathname.startsWith(BASE_PATH); } catch { return false; }
+        });
+        if (appTabs.length > 1) {
+          isOtherTabHost = !event.clientId || event.clientId !== hostClientId;
+        }
+      } catch {}
+    }
+
+    const esc = (s) =>
+      String(s || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+
+    const title = isP2p
+      ? "Could not reach the shared Livebook session"
+      : isOtherTabHost
+        ? "Livebook is not responding in the Host tab"
+        : "Livebook is not responding";
+
+    const bodyText = isP2p
+      ? "The host browser's Livebook server did not respond. Ask the host to check their tab, or retry in a moment."
+      : isOtherTabHost
+        ? "Another open livemd.page tab (in another window or tab group) is currently running the shared VM, and its Livebook server did not respond. Close that other tab or take over here to start a fresh VM."
+        : "The local Livebook server inside the browser VM could not be reached. It may still be starting or restarting. If you have another livemd.page tab open in another window or tab group, closing the older tab can also help.";
+
+    const takeoverBtn = !isP2p && isOtherTabHost
+      ? `<button type="button" id="btn-takeover" style="padding:8px 14px;border-radius:8px;border:none;background:#4f46e5;color:#fff;font-size:13px;font-weight:500;cursor:pointer;">Take Over VM Here</button>`
+      : "";
+
+    const html =
+      `<!doctype html><meta charset="utf-8"><title>${esc(title)}</title>` +
+      `<body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,system-ui,sans-serif;background:#f8fafc;color:#0f172a;padding:24px;">` +
+      `<div style="max-width:460px;width:100%;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;padding:24px;box-shadow:0 4px 16px rgba(15,23,42,0.06);">` +
+      `<h2 style="margin:0 0 10px;font-size:17px;font-weight:600;">${esc(title)}</h2>` +
+      `<p style="margin:0 0 18px;font-size:13.5px;line-height:1.55;color:#475569;">${esc(bodyText)}</p>` +
+      `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;">` +
+      takeoverBtn +
+      `<button type="button" onclick="location.reload()" style="padding:8px 14px;border-radius:8px;border:1px solid #cbd5e1;background:#fff;color:#0f172a;font-size:13px;font-weight:500;cursor:pointer;">Retry</button>` +
+      `</div>` +
+      `<details style="font-size:12px;color:#64748b;"><summary style="cursor:pointer;">Technical details</summary>` +
+      `<pre style="margin:8px 0 0;padding:10px;border-radius:8px;background:#f1f5f9;color:#334155;overflow:auto;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;">${esc(reply.error)}</pre>` +
+      `</details></div>` +
+      `<script>var b=document.getElementById("btn-takeover");if(b){b.onclick=function(){b.disabled=true;b.textContent="Requesting...";window.parent.postMessage({type:"livemd-takeover-request"},location.origin);};}</script>` +
+      `</body>`;
+
+    return new Response(html, {
       status: 502,
       headers: {
-        "Content-Type": "text/plain; charset=utf-8",
+        "Content-Type": "text/html; charset=utf-8",
         "Cross-Origin-Embedder-Policy": "require-corp",
         "Cross-Origin-Resource-Policy": "same-origin",
       },

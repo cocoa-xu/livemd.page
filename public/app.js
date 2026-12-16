@@ -171,6 +171,8 @@ let browserStorageSummary = "Checking browser storage...";
 let activeManifest = buildFallbackManifest(RUNTIME_CONFIG);
 let runningAppVersion = RUNTIME_CONFIG.imageVersion;
 let appVersionLoaded = false;
+let peerHostVersion = "";
+let notifiedHostVersionMismatch = "";
 let dismissedUpdateKey = null;
 let lastUpdateCheckAt = 0;
 let periodicSaveTimer = null;
@@ -632,6 +634,13 @@ async function hostImportNotebookUrl(rawUrl) {
 }
 
 async function executeHostOperation(op, args = {}) {
+  if (op === "relinquishHost") {
+    setTimeout(() => {
+      relinquishHostToPeer().catch(() => {});
+    }, 30);
+    return { ok: true };
+  }
+
   if (!vm || !vmReady) throw new Error("Linux VM is still starting.");
 
   if (op === "getStats") {
@@ -1471,21 +1480,107 @@ function broadcastHostState() {
     tabId,
     vmReady,
     livebookReady,
+    version: runningAppVersion,
     metrics,
   });
+}
+
+function checkPeerHostVersionMismatch(hostVer) {
+  if (tabRole !== "peer" || !hostVer) return;
+  peerHostVersion = String(hostVer);
+  if (!runningAppVersion || peerHostVersion === runningAppVersion) return;
+  if (notifiedHostVersionMismatch === peerHostVersion) return;
+  notifiedHostVersionMismatch = peerHostVersion;
+  showToast(
+    "Another tab is hosting an older version",
+    `Another open livemd.page tab (v${peerHostVersion}) is currently running the shared VM. Close that tab or take over here to use v${runningAppVersion}.`,
+    {
+      accent: true,
+      durationMs: 0,
+      actions: [
+        { label: "Later", onClick: (card) => card.remove() },
+        {
+          label: "Take Over Here",
+          primary: true,
+          onClick: (card) => {
+            card.remove();
+            requestTakeOverFromPeer();
+          },
+        },
+      ],
+    }
+  );
+}
+
+async function relinquishHostToPeer() {
+  if (tabRole !== "host") return;
+  stopLiveSharing(true);
+  closeAllTerminalTabs();
+  for (const p of peerPtyProcs) {
+    try { p.kill(); } catch {}
+  }
+  peerPtyProcs.clear();
+  try {
+    if (vm && vmReady) await vm.exec("sync", [], { user: "root" }).catch(() => {});
+  } catch {}
+  hostBridge?.destroy?.();
+  hostBridge = null;
+  try { vm?.stop?.(); } catch {}
+  vm = null;
+  vmReady = false;
+  livebookReady = false;
+  tabRole = "peer";
+  if (releaseHostLock) {
+    try { releaseHostLock(); } catch {}
+    releaseHostLock = null;
+  }
+  $("boot-screen").style.display = "flex";
+  $("iframe-host").style.display = "none";
+  livebookIframe = null;
+  bootLogs = [];
+  showToast("VM moved to another tab", "This tab is now connected as a Shared Peer Tab.", { durationMs: 4000 });
+  await new Promise((r) => setTimeout(r, 350));
+  queueStandbyHostFailover();
+  await startAsPeer();
+}
+
+async function requestTakeOverFromPeer() {
+  if (tabRole !== "peer") return;
+  const btn = $("btn-takeover");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Requesting...";
+  }
+  try {
+    await callHostRpc("relinquishHost");
+    showToast("Taking over VM", "Switching the shared Linux VM to this tab...", { accent: true, durationMs: 3500 });
+  } catch {
+    showToast(
+      "Close the other livemd.page tab",
+      "Another open livemd.page tab (in another window or tab group) is running an older version or is not responding. Close that tab and this tab will take over automatically.",
+      { accent: true, durationMs: 9000 }
+    );
+  } finally {
+    if (btn && tabRole === "peer") {
+      btn.disabled = false;
+      btn.textContent = "Take Over Here";
+    }
+  }
 }
 
 async function startAsPeer() {
   if (tabRole === "host") return;
   tabRole = "peer";
+  peerHostVersion = "";
   fetchAppVersion().then((v) => {
     if (v?.appVersion) {
       runningAppVersion = v.appVersion;
       appVersionLoaded = true;
+      checkPeerHostVersionMismatch(peerHostVersion);
     }
   });
   setTopStatus("busy", "Connecting to Host tab...");
-  setBootHeadline("Connecting to the shared Livebook VM in your active tab...");
+  setBootHeadline("Connecting to the shared Livebook VM in another open tab...");
   logBoot("Another livemd.page tab already owns the Linux VM and OPFS drive.");
   logBoot("Sharing the same Livebook server and /home/user drive with zero extra VM memory.");
   updateRoleLabels();
@@ -1493,17 +1588,24 @@ async function startAsPeer() {
   // Wait until Host Tab reports Livebook is ready
   const waitReady = async () => {
     const start = performance.now();
+    let warnedSlow = false;
     while (tabRole === "peer" && performance.now() - start < 65000) {
       const q = await queryBridgeHost();
       if (q.hasHost) {
         try {
           const st = await callHostRpc("getStats");
           Object.assign(metrics, st);
+          if (st.version) checkPeerHostVersionMismatch(st.version);
           if (st.livebookReady) {
             livebookReady = true;
             return true;
           }
         } catch {}
+      }
+      if (!warnedSlow && performance.now() - start > 10000) {
+        warnedSlow = true;
+        setBootHeadline("Another livemd.page tab owns the VM, but its Livebook server is not responding.");
+        logBoot("Check your other windows or tab groups and close the older livemd.page tab if it is stuck.");
       }
       cluster?.postMessage({ type: "PEER_HELLO", tabId });
       await new Promise((r) => setTimeout(r, 350));
@@ -1524,13 +1626,14 @@ async function startAsPeer() {
         try {
           const st = await callHostRpc("getStats");
           Object.assign(metrics, st);
+          if (st.version) checkPeerHostVersionMismatch(st.version);
           updateDriveIndicators();
         } catch {}
       }, 5000);
     }
   } else {
-    setBootHeadline("Waiting for Host tab timed out. Reload to start a fresh VM.");
-    setTopStatus("error", "Host unavailable");
+    setBootHeadline("The other livemd.page Host tab did not respond. Close that tab and reload to start a fresh VM here.");
+    setTopStatus("error", "Host unresponsive");
   }
 }
 
@@ -1564,6 +1667,7 @@ if (cluster) {
       broadcastHostState();
     } else if (msg.type === "HOST_STATE" && tabRole === "peer") {
       if (msg.metrics) Object.assign(metrics, msg.metrics);
+      if (msg.version) checkPeerHostVersionMismatch(msg.version);
       updateDriveIndicators();
     } else if (msg.type === "HOST_SUSPENDED" && tabRole === "peer") {
       setTopStatus("busy", "Host suspended");
@@ -2029,7 +2133,21 @@ function openBackupModal(mode) {
 
 function updateRoleLabels() {
   const isHost = tabRole === "host";
-  $("st-role").textContent = isHost ? "Host Tab (VM Owner)" : tabRole === "peer" ? "Shared Peer Tab" : "Connecting...";
+  const isPeer = tabRole === "peer";
+  const peerLabel = peerHostVersion ? `Shared Peer Tab (Host v${peerHostVersion})` : "Shared Peer Tab";
+  $("st-role").textContent = isHost ? "Host Tab (VM Owner)" : isPeer ? peerLabel : "Connecting...";
+  const peerBlock = $("peer-host-block");
+  if (peerBlock) {
+    peerBlock.hidden = !isPeer;
+    const desc = $("st-peer-desc");
+    if (desc && isPeer) {
+      if (peerHostVersion && peerHostVersion !== runningAppVersion) {
+        desc.textContent = `Another open livemd.page tab (v${peerHostVersion}) is hosting the shared VM. Close that tab or take over here to run v${runningAppVersion}.`;
+      } else {
+        desc.textContent = "Another open livemd.page tab currently hosts the shared Linux VM. Close that tab or take over here to run the VM in this tab.";
+      }
+    }
+  }
   $("btn-suspend").disabled = !isHost;
   $("btn-reboot").disabled = !isHost;
   $("btn-wisp-save").disabled = !isHost;
@@ -3012,6 +3130,14 @@ function initUI() {
   $("btn-settings").addEventListener("click", toggleSettings);
   $("btn-status").addEventListener("click", toggleSettings);
   $("btn-settings-close").addEventListener("click", closeSideDrawers);
+  $("btn-takeover")?.addEventListener("click", requestTakeOverFromPeer);
+
+  window.addEventListener("message", (ev) => {
+    if (ev.origin !== location.origin) return;
+    if (ev.data?.type === "livemd-takeover-request") {
+      requestTakeOverFromPeer();
+    }
+  });
 
   $("sel-transport").addEventListener("change", async () => {
     livebookTransport = $("sel-transport").value;
