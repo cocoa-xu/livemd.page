@@ -28,6 +28,7 @@ let shimSourceUrl = "/bridge/ws_shim.js";
 const p2pSidToTab = new Map(); // p2pSid -> { clientId, transport }
 const p2pTabToSid = new Map(); // guestTabClientId -> p2pSid
 const p2pFrameToSid = new Map(); // childIframeClientId -> p2pSid
+const p2pSessionToSid = new Map(); // Livebook sessionId -> p2pSid (for sandboxed Kino v6.html imports)
 
 self.addEventListener("install", (event) => {
   event.waitUntil(self.skipWaiting());
@@ -122,6 +123,11 @@ function appendP2pParam(pathOrUrl, sid) {
   }
 }
 
+function extractSessionIdFromPath(strippedPath) {
+  const m = /^\/(?:public\/)?sessions\/(?!node\/)([a-z0-9]{8,})(?:\/|\?|$)/i.exec(strippedPath || "");
+  return m ? m[1] : "";
+}
+
 function unregisterP2pClient(clientId) {
   const sid = p2pTabToSid.get(clientId);
   if (!sid) return;
@@ -129,6 +135,9 @@ function unregisterP2pClient(clientId) {
   p2pSidToTab.delete(sid);
   for (const [fid, fsid] of p2pFrameToSid.entries()) {
     if (fsid === sid) p2pFrameToSid.delete(fid);
+  }
+  for (const [sessId, ssid] of p2pSessionToSid.entries()) {
+    if (ssid === sid) p2pSessionToSid.delete(sessId);
   }
 }
 
@@ -152,7 +161,7 @@ async function resolveP2pBySid(sid, resultingClientId = "", allowDiscover = true
   return { client: null, transport: "websocket", isP2p: true, p2pSid: sid };
 }
 
-async function resolveBridgeTarget({ explicitSid = "", referrer = "", sourceClientId = "", resultingClientId = "" }) {
+async function resolveBridgeTarget({ explicitSid = "", referrer = "", sourceClientId = "", resultingClientId = "", strippedPath = "" }) {
   // 1. Explicit ?__p2p=<sid> (from iframe URL or ws_shim.js)
   if (explicitSid) {
     return resolveP2pBySid(explicitSid, resultingClientId);
@@ -173,6 +182,14 @@ async function resolveBridgeTarget({ explicitSid = "", referrer = "", sourceClie
     sid = extractP2pSidFromUrl(referrer);
   }
 
+  // 4. Sandboxed Kino iframe (opaque origin, no Referer): match /public/sessions/<sessionId>/...
+  if (!sid && strippedPath) {
+    const sessId = extractSessionIdFromPath(strippedPath);
+    if (sessId && p2pSessionToSid.has(sessId)) {
+      sid = p2pSessionToSid.get(sessId);
+    }
+  }
+
   if (sid) {
     if (sourceClientId && !p2pTabToSid.has(sourceClientId)) {
       p2pFrameToSid.set(sourceClientId, sid);
@@ -180,7 +197,7 @@ async function resolveBridgeTarget({ explicitSid = "", referrer = "", sourceClie
     return resolveP2pBySid(sid, resultingClientId);
   }
 
-  // 4. Normal local VM Host Tab
+  // 5. Normal local VM Host Tab
   const host = await getHostClient();
   return { client: host, transport: bridgeTransport, isP2p: false, p2pSid: "" };
 }
@@ -343,26 +360,28 @@ async function handleLivebookFetch(event, request, url) {
   }
 
   const explicitSid = (url.searchParams.get(P2P_PARAM) || "").trim();
+  const rawStripped = url.pathname.slice(BASE_PATH.length) || "/";
   let { client, transport, isP2p, p2pSid } = await resolveBridgeTarget({
     explicitSid,
     referrer: request.referrer || "",
     sourceClientId: event.clientId || "",
     resultingClientId: event.resultingClientId || "",
+    strippedPath: rawStripped,
   });
 
-  // Sandboxed Kino iframes (/livebook/iframe/v6.html) have opaque origin and may omit Referer.
-  // v6.html is a static checksum-verified HTML shell identical across all Livebook instances,
-  // so fall back to any active P2P guest bridge if no local VM host is running.
-  const rawStripped = url.pathname.slice(BASE_PATH.length) || "/";
-  if (!client && !explicitSid && rawStripped.startsWith("/iframe/")) {
+  // Sandboxed Kino iframes (/livebook/iframe/v6.html and /livebook/public/sessions/*) have opaque
+  // origin and omit Referer. Fall back to active P2P guest bridges if no local VM host is running.
+  const isSandboxedPublicAsset = rawStripped.startsWith("/iframe/") || rawStripped.startsWith("/public/");
+  if (!client && !explicitSid && isSandboxedPublicAsset) {
     await discoverBridgeClients();
     client = await getHostClient(false);
     if (!client) {
-      for (const entry of p2pSidToTab.values()) {
+      for (const [sid, entry] of p2pSidToTab.entries()) {
         const c = await self.clients.get(entry.clientId);
         if (c) {
           client = c;
           isP2p = true;
+          p2pSid = sid;
           break;
         }
       }
@@ -402,33 +421,62 @@ async function handleLivebookFetch(event, request, url) {
     bodyBuf = await request.arrayBuffer();
   }
 
-  const reply = await new Promise((resolve, reject) => {
-    const mc = new MessageChannel();
-    const timer = setTimeout(() => {
-      mc.port1.close();
-      reject(new Error("Livebook bridge timeout (65s)"));
-    }, 65000);
+  // Remember sessionId -> p2pSid so sandboxed Kino v6.html module imports know which P2P room owns the session
+  if (isP2p && p2pSid) {
+    const sessId = extractSessionIdFromPath(strippedPath);
+    if (sessId) p2pSessionToSid.set(sessId, p2pSid);
+  }
 
-    mc.port1.onmessage = (ev) => {
-      clearTimeout(timer);
-      mc.port1.close();
-      resolve(ev.data);
-    };
+  const sendHttpToClient = (targetClient) =>
+    new Promise((resolve, reject) => {
+      const mc = new MessageChannel();
+      const timer = setTimeout(() => {
+        mc.port1.close();
+        reject(new Error("Livebook bridge timeout (65s)"));
+      }, 65000);
 
-    const transfer = [mc.port2];
-    if (bodyBuf && bodyBuf.byteLength > 0) transfer.push(bodyBuf);
+      mc.port1.onmessage = (ev) => {
+        clearTimeout(timer);
+        mc.port1.close();
+        resolve(ev.data);
+      };
 
-    client.postMessage(
-      {
-        type: "livebook-http-request",
-        method: request.method,
-        path: strippedPath,
-        headers: reqHeaders,
-        body: bodyBuf,
-      },
-      transfer
-    );
-  });
+      const bodyCopy = bodyBuf && bodyBuf.byteLength > 0 ? bodyBuf.slice(0) : null;
+      const transfer = [mc.port2];
+      if (bodyCopy) transfer.push(bodyCopy);
+
+      targetClient.postMessage(
+        {
+          type: "livebook-http-request",
+          method: request.method,
+          path: strippedPath,
+          headers: reqHeaders,
+          body: bodyCopy,
+        },
+        transfer
+      );
+    });
+
+  let reply = await sendHttpToClient(client);
+
+  // If a sandboxed Kino asset (/public/sessions/...) hit local VM by default and got 404
+  // (e.g. after SW restart when user has BOTH a local VM and a P2P Guest tab open), try P2P Guest tabs!
+  if (!isP2p && !explicitSid && rawStripped.startsWith("/public/sessions/") && reply?.status === 404) {
+    await discoverBridgeClients();
+    for (const [sid, entry] of p2pSidToTab.entries()) {
+      const c = await self.clients.get(entry.clientId);
+      if (!c) continue;
+      const alt = await sendHttpToClient(c).catch(() => null);
+      if (alt && !alt.error && alt.status !== 404) {
+        reply = alt;
+        isP2p = true;
+        p2pSid = sid;
+        const sessId = extractSessionIdFromPath(strippedPath);
+        if (sessId) p2pSessionToSid.set(sessId, sid);
+        break;
+      }
+    }
+  }
 
   if (reply.error) {
     return new Response(`Livebook guest error: ${reply.error}`, {
@@ -459,7 +507,11 @@ async function handleLivebookFetch(event, request, url) {
     if (lk === "content-encoding") contentEncoding = v;
     if (lk === "location" && v.startsWith("/")) {
       let loc = !v.startsWith(BASE_PATH + "/") && v !== BASE_PATH ? BASE_PATH + v : v;
-      if (isP2p && p2pSid) loc = appendP2pParam(loc, p2pSid);
+      if (isP2p && p2pSid) {
+        const redirSess = extractSessionIdFromPath(loc.slice(BASE_PATH.length) || "/");
+        if (redirSess) p2pSessionToSid.set(redirSess, p2pSid);
+        loc = appendP2pParam(loc, p2pSid);
+      }
       outHeaders.append(k, loc);
       continue;
     }
@@ -467,7 +519,15 @@ async function handleLivebookFetch(event, request, url) {
   }
 
   outHeaders.set("Cross-Origin-Embedder-Policy", "require-corp");
-  outHeaders.set("Cross-Origin-Resource-Policy", "same-origin");
+  if (isSandboxedPublicAsset) {
+    // Sandboxed Kino iframes run with opaque cross-origin ("null") and import /public/sessions/* modules
+    outHeaders.set("Cross-Origin-Resource-Policy", "cross-origin");
+    if (!outHeaders.has("Access-Control-Allow-Origin")) {
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+    }
+  } else {
+    outHeaders.set("Cross-Origin-Resource-Policy", "same-origin");
+  }
 
   let bodyBytes = reply.body ? new Uint8Array(reply.body) : new Uint8Array(0);
   const status = reply.status || 200;
