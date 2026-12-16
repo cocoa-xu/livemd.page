@@ -763,6 +763,75 @@ input[type="text"]:focus, input[type="url"]:focus, input[type="password"]:focus,
 .toast-desc { font-size: 11.8px; color: var(--muted); line-height: 1.48; }
 .toast-actions { display: flex; justify-content: flex-end; gap: 6px; }
 
+/* ---------- P2P Collaboration UI ---------- */
+.tb-btn.sharing-live {
+  border-color: rgba(22, 163, 74, 0.45);
+  background: rgba(22, 163, 74, 0.12);
+  color: var(--green);
+}
+.tb-btn.danger {
+  border-color: rgba(220, 38, 38, 0.38);
+  color: var(--red);
+}
+.tb-btn.danger:hover { background: rgba(220, 38, 38, 0.12); }
+
+.check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-soft);
+  cursor: pointer;
+  line-height: 1.45;
+}
+.check-row input[type="checkbox"] {
+  margin-top: 2px;
+  accent-color: var(--accent);
+}
+
+.collab-list {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.collab-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  font-size: 12.2px;
+}
+.collab-row-meta {
+  font-family: var(--font-mono);
+  font-size: 10.8px;
+  color: var(--muted);
+}
+.collab-empty {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px dashed var(--border);
+  color: var(--muted);
+  font-size: 11.8px;
+  text-align: center;
+}
+
+.guest-join-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.guest-join-panel[hidden] { display: none; }
+
 @media (max-width: 720px) {
   .tb-hide-sm, .tb-hide-md { display: none !important; }
   .brand-name { font-size: 12.5px; }

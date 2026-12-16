@@ -37,6 +37,14 @@
         <span id="ico-home" class="ico"></span>
         <span class="lbl">Home</span>
       </button>
+      <button id="btn-share" class="tb-btn" type="button" title="Invite collaborators directly into your browser Livebook over P2P WebRTC">
+        <span id="ico-share" class="ico"></span>
+        <span class="lbl">Share</span>
+        <span id="share-pill-count" class="pill-meta" hidden>Live</span>
+      </button>
+      <button id="btn-leave-p2p" class="tb-btn danger" type="button" hidden title="Leave this shared P2P Livebook session">
+        <span class="lbl">Leave Session</span>
+      </button>
     </div>
 
     <div class="tb-right">
@@ -67,9 +75,23 @@
               <p class="boot-sub">Livebook, Elixir 1.20, Kino, and Pythonx running locally in your browser.</p>
             </div>
           </div>
-          <div class="boot-progress-row">
+          <div class="boot-progress-row" id="boot-progress-row">
             <span id="boot-spinner" class="spinner"></span>
             <span id="boot-status">Initializing shared browser Linux runtime...</span>
+          </div>
+          <div id="guest-join-panel" class="guest-join-panel" hidden>
+            <label class="field-label" for="inp-guest-name">Your display name</label>
+            <div class="input-row">
+              <input id="inp-guest-name" type="text" maxlength="40" placeholder="Guest" />
+              <button id="btn-guest-join" class="btn primary" type="button">Join Livebook</button>
+            </div>
+            <p class="field-hint">
+              Connects peer-to-peer to the host browser via encrypted WebRTC. No local Linux VM or OPFS storage is needed.
+            </p>
+            <div id="guest-join-msg" class="modal-msg"></div>
+            <div class="inline-actions" style="margin-top:4px;">
+              <a href="/" class="btn subtle sm" style="text-decoration:none;">Open My Own Local Livebook</a>
+            </div>
           </div>
           <pre id="boot-log" class="boot-log"></pre>
           <p class="boot-legal">
@@ -352,6 +374,62 @@
         <button id="btn-modal-backup-close" class="btn subtle sm" type="button">Close</button>
       </div>
       <div class="modal-body" id="modal-backup-body"></div>
+    </div>
+  </div>
+
+  <!-- Modal: P2P WebRTC Live Sharing -->
+  <div id="modal-share" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-share-title">
+      <div class="modal-head">
+        <h2 id="modal-share-title">Live Collaboration (P2P WebRTC)</h2>
+        <button id="btn-modal-share-close" class="btn subtle sm" type="button">Close</button>
+      </div>
+      <div class="modal-body">
+        <div id="share-setup-view">
+          <p class="field-hint">
+            Invite others to collaborate directly inside your browser Livebook. All notebook traffic flows peer-to-peer over DTLS-encrypted WebRTC DataChannels, and the invite secret stays in the URL fragment so our signaling server never sees it.
+          </p>
+          <label class="field-label" for="inp-host-name" style="margin-top:8px;">Your host display name</label>
+          <input id="inp-host-name" type="text" maxlength="40" placeholder="Host" />
+          <label class="check-row" style="margin-top:8px;">
+            <input id="chk-auto-approve" type="checkbox" />
+            <span>Auto-approve anyone with the invite link (off prompts you before each guest joins)</span>
+          </label>
+          <p class="field-hint" style="margin-top:6px;">
+            Guests can edit and run notebooks inside Livebook with their own cursor, and cannot access your Settings, Terminal drawer, or OPFS backup controls. Keep this Host tab open while sharing.
+          </p>
+          <div id="share-modal-msg" class="modal-msg"></div>
+          <div class="inline-actions" style="justify-content:flex-end;margin-top:6px;">
+            <button id="btn-share-start" class="btn primary" type="button">Start Live Sharing</button>
+          </div>
+        </div>
+
+        <div id="share-live-view" hidden>
+          <label class="field-label" for="out-share-link">Invite link (secret key stays in #fragment)</label>
+          <div class="input-row">
+            <input id="out-share-link" type="text" readonly />
+            <button id="btn-copy-share-link" class="btn primary sm" type="button">Copy Link</button>
+          </div>
+          <label class="check-row" style="margin-top:8px;">
+            <input id="chk-auto-approve-live" type="checkbox" />
+            <span>Auto-approve guests with this link</span>
+          </label>
+
+          <div id="share-pending-wrap" hidden style="margin-top:10px;">
+            <div class="field-label">Waiting for approval</div>
+            <div id="share-pending-list" class="collab-list"></div>
+          </div>
+
+          <div style="margin-top:10px;">
+            <div class="field-label">Connected collaborators (<span id="share-peer-total">0</span>)</div>
+            <div id="share-peers-list" class="collab-list"></div>
+          </div>
+
+          <div class="inline-actions" style="justify-content:flex-end;margin-top:10px;">
+            <button id="btn-share-stop" class="btn danger sm" type="button">Stop Sharing</button>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 

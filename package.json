@@ -9,6 +9,7 @@
     "dev": "node scripts/dev_server.mjs"
   },
   "dependencies": {
+    "fzstd": "^0.1.1",
     "unkernel": "0.3.0-261211-8c60aa6"
   }
 }

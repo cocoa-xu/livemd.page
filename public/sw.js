@@ -1,13 +1,16 @@
 // ============================================================================
-// livemd.page Multi-Tab Shared Service Worker
+// livemd.page Multi-Tab & P2P WebRTC Shared Service Worker
 //
-// Single-VM, Multi-Tab architecture:
-//   - ONE elected Host Tab runs the unkernel Linux VM + Livebook + OPFS disks.
-//   - ALL tabs (including iframes and middle-clicked /livebook/* tabs) route:
-//       1. /livebook/* HTTP requests -> Host Tab -> vm.connect(8080/8081)
-//       2. livebook-ws-open (transferred MessagePort) -> Host Tab (zero-hop!)
-//       3. livemd-rpc (transferred MessagePort) -> Host Tab (Files, Terminal, URL import)
-//   - Always gunzips gzip-encoded assets and enforces COEP/CORP headers.
+// Routing:
+//   - Local Single-VM Multi-Tab:
+//       ONE elected Host Tab registers via `livebook-bridge-register`.
+//       All local tabs route /livebook/* HTTP, livebook-ws-open, and livemd-rpc
+//       zero-hop to that Host Tab.
+//   - Remote P2P Guest Tabs (`?join=<room>#key=<secret>`):
+//       Each Guest Tab registers via `livebook-p2p-register`. Its child
+//       Livebook iframe (and nested Kino iframes) are tracked via
+//       `p2pFrameToTab` so a user can join remote P2P Livebooks in one tab
+//       WITHOUT disturbing their own local VM running in other tabs!
 // ============================================================================
 
 const BASE_PATH = "/livebook";
@@ -16,6 +19,10 @@ const SHIM_PATH = `${BASE_PATH}/__bridge__/ws_shim.js`;
 let hostClientId = null;
 let bridgeTransport = "websocket"; // "websocket" | "longpoll"
 let shimSourceUrl = "/bridge/ws_shim.js";
+
+// Per-tab P2P guest routing: allows local VM tabs and P2P guest tabs to coexist
+const p2pHostTabs = new Map(); // guestTabClientId -> { transport }
+const p2pFrameToTab = new Map(); // childIframeClientId -> guestTabClientId
 
 self.addEventListener("install", (event) => {
   event.waitUntil(self.skipWaiting());
@@ -32,6 +39,38 @@ async function getHostClient() {
     hostClientId = null;
   }
   return null;
+}
+
+async function resolveBridgeClient(sourceClientId, resultingClientId = "") {
+  let p2pTabId = null;
+  if (sourceClientId) {
+    if (p2pHostTabs.has(sourceClientId)) {
+      p2pTabId = sourceClientId;
+    } else if (p2pFrameToTab.has(sourceClientId)) {
+      p2pTabId = p2pFrameToTab.get(sourceClientId);
+    }
+  }
+  if (!p2pTabId && resultingClientId && p2pFrameToTab.has(resultingClientId)) {
+    p2pTabId = p2pFrameToTab.get(resultingClientId);
+  }
+
+  if (p2pTabId) {
+    const c = await self.clients.get(p2pTabId);
+    if (c) {
+      if (resultingClientId && resultingClientId !== p2pTabId) {
+        p2pFrameToTab.set(resultingClientId, p2pTabId);
+      }
+      const meta = p2pHostTabs.get(p2pTabId);
+      return { client: c, transport: meta?.transport || "websocket", isP2p: true };
+    }
+    p2pHostTabs.delete(p2pTabId);
+    for (const [fid, tid] of p2pFrameToTab.entries()) {
+      if (tid === p2pTabId) p2pFrameToTab.delete(fid);
+    }
+  }
+
+  const host = await getHostClient();
+  return { client: host, transport: bridgeTransport, isP2p: false };
 }
 
 self.addEventListener("message", (event) => {
@@ -55,6 +94,29 @@ self.addEventListener("message", (event) => {
     return;
   }
 
+  if (msg.type === "livebook-p2p-register") {
+    const id = event.source && event.source.id;
+    if (id) {
+      p2pHostTabs.set(id, { transport: msg.transport || "websocket" });
+      if (msg.shimSourceUrl) shimSourceUrl = msg.shimSourceUrl;
+    }
+    if (event.ports && event.ports[0]) {
+      event.ports[0].postMessage({ ok: Boolean(id), clientId: id || null });
+    }
+    return;
+  }
+
+  if (msg.type === "livebook-p2p-unregister") {
+    const id = event.source && event.source.id;
+    if (id) {
+      p2pHostTabs.delete(id);
+      for (const [fid, tid] of p2pFrameToTab.entries()) {
+        if (tid === id) p2pFrameToTab.delete(fid);
+      }
+    }
+    return;
+  }
+
   if (msg.type === "livebook-bridge-query") {
     const replyPort = event.ports && event.ports[0];
     if (!replyPort) return;
@@ -71,18 +133,19 @@ self.addEventListener("message", (event) => {
     return;
   }
 
-  // Zero-hop cross-tab WebSocket tunnel: transfer client's MessagePort straight to Host Tab
+  // Zero-hop WebSocket tunnel: route to P2P guest tab if caller is a P2P iframe, else local VM Host Tab
   if (msg.type === "livebook-ws-open") {
     const wsPort = event.ports && event.ports[0];
     if (!wsPort) return;
+    const srcId = event.source && event.source.id ? event.source.id : "";
     event.waitUntil(
-      getHostClient().then((client) => {
+      resolveBridgeClient(srcId).then(({ client }) => {
         if (client) {
           client.postMessage(msg, [wsPort]);
         } else {
           try {
-            wsPort.postMessage({ type: "error", message: "No active livemd.page VM host tab" });
-            wsPort.postMessage({ type: "close", code: 1006, reason: "No VM host", wasClean: false });
+            wsPort.postMessage({ type: "error", message: "No active Livebook host tab" });
+            wsPort.postMessage({ type: "close", code: 1006, reason: "No host", wasClean: false });
             wsPort.close();
           } catch {}
         }
@@ -91,7 +154,7 @@ self.addEventListener("message", (event) => {
     return;
   }
 
-  // Zero-hop cross-tab control RPC (Files, Terminal PTY, URL import, Drive stats)
+  // Zero-hop cross-tab control RPC (local VM Host Tab ONLY, never P2P guest tabs)
   if (msg.type === "livemd-rpc") {
     const rpcPort = event.ports && event.ports[0];
     if (!rpcPort) return;
@@ -126,11 +189,11 @@ async function maybeGunzip(bytes, contentEncoding) {
   return { bytes: out, gunzipped: true };
 }
 
-function injectShimIntoHtml(htmlBytes) {
+function injectShimIntoHtml(htmlBytes, transport) {
   const dec = new TextDecoder();
   const enc = new TextEncoder();
   let html = dec.decode(htmlBytes);
-  const tag = `<script src="${SHIM_PATH}" data-base-path="${BASE_PATH}" data-transport="${bridgeTransport}"></script>`;
+  const tag = `<script src="${SHIM_PATH}" data-base-path="${BASE_PATH}" data-transport="${transport}"></script>`;
   if (/<head[^>]*>/i.test(html)) {
     html = html.replace(/<head[^>]*>/i, (m) => `${m}\n    ${tag}`);
   } else {
@@ -139,7 +202,7 @@ function injectShimIntoHtml(htmlBytes) {
   return enc.encode(html);
 }
 
-async function handleLivebookFetch(request, url) {
+async function handleLivebookFetch(event, request, url) {
   if (url.pathname === BASE_PATH) {
     return new Response(null, {
       status: 302,
@@ -165,7 +228,7 @@ async function handleLivebookFetch(request, url) {
     });
   }
 
-  const client = await getHostClient();
+  const { client, transport } = await resolveBridgeClient(event.clientId || "", event.resultingClientId || "");
   if (!client) {
     return new Response(
       `<!doctype html><meta charset="utf-8"><title>livemd.page</title><body style="font-family:system-ui,sans-serif;padding:40px;text-align:center;"><h2>Livebook runtime is not running yet</h2><p>Open <a href="/">livemd.page</a> first to start the shared browser Linux VM.</p></body>`,
@@ -275,7 +338,7 @@ async function handleLivebookFetch(request, url) {
     status < 300 &&
     contentType.toLowerCase().includes("text/html")
   ) {
-    bodyBytes = injectShimIntoHtml(bodyBytes);
+    bodyBytes = injectShimIntoHtml(bodyBytes, transport);
     outHeaders.set("Content-Length", String(bodyBytes.byteLength));
   }
 
@@ -297,7 +360,7 @@ self.addEventListener("fetch", (event) => {
   if (url.pathname !== BASE_PATH && !url.pathname.startsWith(BASE_PATH + "/")) return;
 
   event.respondWith(
-    handleLivebookFetch(event.request, url).catch((err) => {
+    handleLivebookFetch(event, event.request, url).catch((err) => {
       return new Response(`Livebook SW proxy error: ${err?.message || err}`, {
         status: 502,
         headers: {

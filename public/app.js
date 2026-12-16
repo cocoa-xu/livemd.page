@@ -7,18 +7,23 @@
 //   - Automatic failover: if the Host Tab closes, a Peer Tab promotes to Host
 // ============================================================================
 import { checkSupport, createKernel, decodeSnapshot, encodeSnapshot, resetDataDisk } from "/unkernel/dist/web.mjs";
+import { decompress as decompressZstd } from "/vendor/fzstd.mjs";
 import { RUNTIME_CONFIG } from "/config.js";
 import {
   createLivebookHostBridge,
   ensureServiceWorkerReady,
   queryBridgeHost,
 } from "/bridge/livebook_bridge.js";
+import { createP2pHost } from "/collab/p2p_host.js";
+import { createP2pGuest } from "/collab/p2p_guest.js";
 import {
   buildFallbackManifest,
   clearVmSession,
   consumeFreshBootOnce,
+  evictPrebootCache,
   fetchAppVersion,
   fetchImageManifest,
+  fetchPrebootSnapshotBytes,
   formatRelativeAge,
   getOrCreateNetMac,
   getPinnedManifest,
@@ -47,6 +52,7 @@ const ICONS = {
   download: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`,
   trash: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`,
   play: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>`,
+  share: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`,
 };
 
 const LOCK_NAME = "livemd_page_vm_host";
@@ -140,6 +146,9 @@ let vm = null;
 let vmReady = false;
 let livebookReady = false;
 let hostBridge = null;
+let p2pHost = null;
+let p2pGuest = null;
+let p2pHostState = null;
 let vmSuspended = false;
 let suspendInProgress = false;
 
@@ -848,11 +857,14 @@ function buildKernelOptions({ manifest, cpus, restoreSnap = null }) {
   const deb = manifest.images.debian;
   const rt = manifest.images.runtime;
   const distroSpec = deb.sha256 ? { kind: "http", url: deb.url, readOnly: true, sha256: deb.sha256 } : deb.url;
+  const runtimeDiskSpec = rt.sha256
+    ? { kind: "http", url: rt.url, readOnly: true, sha256: rt.sha256 }
+    : { kind: "http", url: rt.url, readOnly: true };
 
   return {
     distro: distroSpec,
     disks: [
-      { kind: "http", url: rt.url, readOnly: true },
+      runtimeDiskSpec,
       {
         kind: "data",
         template: "bundled",
@@ -883,6 +895,181 @@ function buildKernelOptions({ manifest, cpus, restoreSnap = null }) {
       }
     },
   };
+}
+
+const LIVEBOOK_START_CMD =
+  'export HOME="/data/livebook_home"\n' +
+  'export MIX_HOME="/data/mix"\n' +
+  'export HEX_HOME="/data/hex"\n' +
+  'export XDG_CACHE_HOME="/data/cache"\n' +
+  'export PYTHONX_CACHE_DIR="/data/cache/pythonx"\n' +
+  'export LIVEBOOK_HOME="/home/user"\n' +
+  'export LIVEBOOK_DATA_PATH="/home/user/.livebook"\n' +
+  'export LIVEBOOK_PORT="8080"\n' +
+  'export LIVEBOOK_IFRAME_PORT="8081"\n' +
+  'export LIVEBOOK_IP="127.0.0.1"\n' +
+  'export LIVEBOOK_TOKEN_ENABLED="false"\n' +
+  'export LIVEBOOK_SHUTDOWN_ENABLED="false"\n' +
+  'export LIVEBOOK_DEFAULT_RUNTIME="standalone"\n' +
+  'export LIVEBOOK_UPDATE_INSTRUCTIONS_URL="https://livemd.page"\n' +
+  'setsid /opt/livemd/bin/livemd-server </dev/null >/tmp/livebook.log 2>&1 &\n';
+
+function canUsePublicPreboot(manifest) {
+  if (RUNTIME_CONFIG.noPreboot) return false;
+  const pb = manifest?.preboot;
+  if (!pb || !pb.url) return false;
+  if (!manifest?.images?.debian?.sha256 || !manifest?.images?.runtime?.sha256) return false;
+  if (!configuredWispUrl) return false;
+  if (pb.cpus && pb.cpus !== configuredCpus) return false;
+  if (pb.driveGiB && pb.driveGiB !== configuredDriveGiB) return false;
+  if (pb.mac && pb.mac.toLowerCase() !== configuredMac.toLowerCase()) return false;
+  return true;
+}
+
+async function mountOpfsDrivesAfterPreboot() {
+  const mnt = await vm.exec(
+    "sh",
+    [
+      "-c",
+      'set -e\n' +
+        'blockdev --flushbufs /dev/wdc /dev/wdd 2>/dev/null || true\n' +
+        'mkdir -p /data /home/user\n' +
+        'if [ -b /dev/wdc ] && ! mountpoint -q /data; then\n' +
+        '  o=noatime,commit=1\n' +
+        '  [ "$(cat /sys/class/block/wdc/queue/discard_max_bytes 2>/dev/null)" -gt 0 ] 2>/dev/null && o=$o,discard\n' +
+        '  mount -t ext4 -o "$o" /dev/wdc /data 2>/dev/null || mount /dev/wdc /data 2>/dev/null || true\n' +
+        'fi\n' +
+        'if mountpoint -q /data; then\n' +
+        '  [ -x /usr/bin/kwbox ] && /usr/bin/kwbox growfs /dev/wdc /data >/dev/null 2>&1 || true\n' +
+        '  mkdir -p /data/workspace /data/mix /data/hex /data/cache/pythonx /data/livebook /data/livebook_home\n' +
+        '  rm -rf /workspace && ln -sfn /data/workspace /workspace\n' +
+        '  echo "OPFS_OK $(df -h /data | awk \'NR==2{print $2}\')"\n' +
+        'else\n' +
+        '  echo "TMPFS"\n' +
+        'fi\n' +
+        'if [ -b /dev/wdd ] && ! mountpoint -q /home/user; then\n' +
+        '  o=noatime,commit=1\n' +
+        '  [ "$(cat /sys/class/block/wdd/queue/discard_max_bytes 2>/dev/null)" -gt 0 ] 2>/dev/null && o=$o,discard\n' +
+        '  mount -t ext4 -o "$o" /dev/wdd /home/user 2>/dev/null || mount /dev/wdd /home/user 2>/dev/null || true\n' +
+        'fi\n' +
+        'if mountpoint -q /home/user; then\n' +
+        '  [ -x /usr/bin/kwbox ] && /usr/bin/kwbox growfs /dev/wdd /home/user >/dev/null 2>&1 || true\n' +
+        '  echo "PERSONAL_OK $(df -B1 /home/user | awk \'NR==2{print $2,$3,$4,$5}\')"\n' +
+        'else\n' +
+        '  echo "PERSONAL_TMPFS"\n' +
+        'fi\n' +
+        'mkdir -p /home/user/imported /home/user/.livebook\n' +
+        'if [ -L /workspace/my-files ] || [ ! -e /workspace/my-files ]; then ln -sfn /home/user /workspace/my-files; fi\n' +
+        'ln -sfn /home/user /my-files\n' +
+        'if [ -s /home/user/.livebook/storage.ets ]; then echo "HAS_LIVEBOOK_DATA"; fi\n',
+    ],
+    { user: "root" }
+  );
+  if ((mnt.exitCode ?? mnt.code) !== 0) {
+    throw new Error(`Post-restore drive mount failed: ${mnt.stderr || mnt.stdout}`);
+  }
+  const opfsMatch = (mnt.stdout || "").match(/OPFS_OK\s+(\S+)/);
+  metrics.storageState = opfsMatch ? `OPFS (${opfsMatch[1]})` : "Memory (/data)";
+  if (!parsePersonalDf(mnt.stdout)) {
+    metrics.personalPersistent = false;
+    metrics.personalStorageState = "Memory (/home/user)";
+  }
+  return { hasSavedLivebookData: (mnt.stdout || "").includes("HAS_LIVEBOOK_DATA") };
+}
+
+async function tryPublicPrebootRestore(manifest) {
+  if (!canUsePublicPreboot(manifest)) return false;
+  const pb = manifest.preboot;
+  const tStart = performance.now();
+  setBootHeadline("Loading pre-warmed Livebook snapshot...");
+  try {
+    const { bytes: zstBytes, cached } = await fetchPrebootSnapshotBytes(pb, ({ cached: isHit, loaded, total }) => {
+      if (isHit) {
+        setBootHeadline("Loading cached Livebook snapshot...");
+      } else if (total > 0) {
+        setBootHeadline(
+          `Downloading instant snapshot (${(loaded / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB)...`
+        );
+      } else {
+        setBootHeadline(`Downloading instant snapshot (${(loaded / 1048576).toFixed(1)} MB)...`);
+      }
+    });
+    const tFetch = Math.round(performance.now() - tStart);
+    logBoot(
+      `${cached ? "Loaded cached" : "Downloaded"} instant snapshot (${(zstBytes.byteLength / 1048576).toFixed(
+        1
+      )} MB) in ${tFetch} ms`
+    );
+
+    setBootHeadline("Decompressing snapshot...");
+    const tDec = performance.now();
+    const rawBytes = decompressZstd(zstBytes);
+    const decoded = decodeSnapshot(rawBytes);
+    logBoot(`Decompressed snapshot in ${Math.round(performance.now() - tDec)} ms`);
+
+    setBootHeadline("Restoring Livebook runtime...");
+    const tVm = performance.now();
+    vm = await createKernel(
+      buildKernelOptions({
+        manifest,
+        cpus: pb.cpus || configuredCpus,
+        restoreSnap: decoded,
+      })
+    );
+    const vmMs = Math.round(performance.now() - tVm);
+
+    const { hasSavedLivebookData } = await mountOpfsDrivesAfterPreboot();
+    vmReady = true;
+    metrics.cpus = vm.stats()?.cpus || configuredCpus;
+
+    const hasWelcome = await vm.exec("test", ["-f", WELCOME_PATH], { user: "root" });
+    if ((hasWelcome.exitCode ?? hasWelcome.code) !== 0) {
+      await hostWriteFileBytes(WELCOME_PATH, new TextEncoder().encode(WELCOME_LIVEMD));
+    }
+
+    if (hasSavedLivebookData) {
+      // Returning user has Hubs/Secrets in /home/user/.livebook/storage.ets: reload Livebook so ETS loads them
+      logBoot("Detected saved Livebook Hubs/Secrets on /home/user, reloading Livebook state...");
+      await vm.exec(
+        "sh",
+        ["-c", "pkill -f beam.smp 2>/dev/null || true; sleep 0.2;\n" + LIVEBOOK_START_CMD],
+        { user: "root" }
+      );
+    }
+
+    hostBridge = createLivebookHostBridge({
+      vm,
+      port: 8080,
+      iframePort: 8081,
+      transport: livebookTransport,
+      onRpc: handleIncomingRpcFromPeer,
+    });
+    await hostBridge.registerAsHost();
+    await waitForLivebookHealth(hasSavedLivebookData ? 45000 : 12000);
+    livebookReady = true;
+
+    const totalMs = Math.round(performance.now() - tStart);
+    logBoot(
+      `Instant boot ready in ${totalMs} ms (VM restore ${vmMs} ms, /home/user ${metrics.personalStorageState})`
+    );
+    setTopStatus("ready", `Host, ${metrics.cpus} vCPUs`);
+    updateDriveIndicators();
+    broadcastHostState();
+    await openInitialNotebookOrHome();
+    startMaintenanceTimers();
+    setTimeout(() => checkForUpdatesNow(false), 3000);
+    return true;
+  } catch (err) {
+    console.warn("[preboot restore failed, falling back to cold boot]", err);
+    try { vm?.stop?.(); } catch {}
+    vm = null;
+    vmReady = false;
+    hostBridge?.destroy?.();
+    hostBridge = null;
+    await evictPrebootCache(pb.url);
+    logBoot(`Instant snapshot skipped (${err?.message || err}), booting fresh...`);
+    return false;
+  }
 }
 
 async function waitForLivebookHealth(timeoutMs = 60000) {
@@ -976,12 +1163,17 @@ async function startAsHost({ fresh = false } = {}) {
     }
   }
 
-  // 2. Fresh boot
+  // 2. Fetch manifest and try public pre-warmed snapshot (~100 ms restore!)
   const fetchedManifest = await fetchImageManifest(RUNTIME_CONFIG.manifestUrl);
   const pinned = getPinnedManifest();
   activeManifest = fetchedManifest || pinned || buildFallbackManifest(RUNTIME_CONFIG);
   setPinnedManifest(activeManifest);
 
+  if (await tryPublicPrebootRestore(activeManifest)) {
+    return;
+  }
+
+  // 3. Cold boot fallback
   setBootHeadline("Booting aarch64 Linux kernel...");
   const tBoot = performance.now();
   try {
@@ -1100,28 +1292,7 @@ async function startAsHost({ fresh = false } = {}) {
   // Start Livebook daemonized via setsid so it survives snapshot suspend/resume cleanly
   setBootHeadline("Starting Livebook v0.19.12 (OTP 29, Elixir 1.20)...");
   const tLb = performance.now();
-  await vm.exec(
-    "sh",
-    [
-      "-c",
-      'export HOME="/data/livebook_home"\n' +
-        'export MIX_HOME="/data/mix"\n' +
-        'export HEX_HOME="/data/hex"\n' +
-        'export XDG_CACHE_HOME="/data/cache"\n' +
-        'export PYTHONX_CACHE_DIR="/data/cache/pythonx"\n' +
-        'export LIVEBOOK_HOME="/home/user"\n' +
-        'export LIVEBOOK_DATA_PATH="/home/user/.livebook"\n' +
-        'export LIVEBOOK_PORT="8080"\n' +
-        'export LIVEBOOK_IFRAME_PORT="8081"\n' +
-        'export LIVEBOOK_IP="127.0.0.1"\n' +
-        'export LIVEBOOK_TOKEN_ENABLED="false"\n' +
-        'export LIVEBOOK_SHUTDOWN_ENABLED="false"\n' +
-        'export LIVEBOOK_DEFAULT_RUNTIME="standalone"\n' +
-        'export LIVEBOOK_UPDATE_INSTRUCTIONS_URL="https://livemd.page"\n' +
-        'setsid /opt/livemd/bin/livemd-server </dev/null >/tmp/livebook.log 2>&1 &\n',
-    ],
-    { user: "root" }
-  );
+  await vm.exec("sh", ["-c", LIVEBOOK_START_CMD], { user: "root" });
 
   try {
     await waitForLivebookHealth(60000);
@@ -1307,6 +1478,7 @@ async function suspendSession() {
   persistUiState();
 
   try {
+    stopLiveSharing(true);
     await vm.exec("sync", [], { user: "root" }).catch(() => {});
     let savedMeta = null;
     await vm.snapshot({
@@ -1387,6 +1559,7 @@ async function rebootVm() {
     showToast("Host tab action", "Switch to the Host tab to reboot the shared Linux VM.");
     return;
   }
+  stopLiveSharing(true);
   await clearVmSession();
   hostBridge?.destroy?.();
   hostBridge = null;
@@ -1411,6 +1584,7 @@ function manifestChanged(latest, current) {
     if (a.sha256 && b.sha256 && a.sha256 !== b.sha256) return true;
     if (a.url && b.url && a.url !== b.url) return true;
   }
+  if ((latest.preboot?.sha256 || "") !== (current.preboot?.sha256 || "")) return true;
   return false;
 }
 
@@ -1502,6 +1676,7 @@ async function wipePersonalDriveCompletely() {
     showToast("Host tab action", "Switch to the Host tab to wipe and reset the OPFS drive.");
     return;
   }
+  stopLiveSharing(true);
   setTopStatus("busy", "Wiping personal drive...");
   await clearVmSession();
   hostBridge?.destroy?.();
@@ -2017,6 +2192,257 @@ function fitTerminal() {
   } catch {}
 }
 
+// ---------- P2P WebRTC Live Collaboration (Host & Guest) ----------
+function renderShareModalState() {
+  const active = Boolean(p2pHost && p2pHostState?.active);
+  $("share-setup-view").hidden = active;
+  $("share-live-view").hidden = !active;
+
+  const btnShare = $("btn-share");
+  const pill = $("share-pill-count");
+  btnShare.classList.toggle("sharing-live", active);
+  if (active) {
+    const n = p2pHostState.connected.length;
+    pill.hidden = false;
+    pill.textContent = n > 0 ? `${n} live` : "Live";
+  } else {
+    pill.hidden = true;
+  }
+
+  if (!active) return;
+
+  $("out-share-link").value = p2pHostState.inviteUrl;
+  $("chk-auto-approve-live").checked = Boolean(p2pHostState.autoApprove);
+  $("share-peer-total").textContent = String(p2pHostState.connected.length);
+
+  const pendingWrap = $("share-pending-wrap");
+  const pendingList = $("share-pending-list");
+  pendingList.innerHTML = "";
+  if (p2pHostState.pending.length > 0) {
+    pendingWrap.hidden = false;
+    for (const p of p2pHostState.pending) {
+      const row = document.createElement("div");
+      row.className = "collab-row";
+      row.innerHTML = `<div><strong>${escapeHtml(p.name)}</strong><div class="collab-row-meta">Waiting for approval</div></div>`;
+      const acts = document.createElement("div");
+      acts.className = "inline-actions";
+      const dec = document.createElement("button");
+      dec.className = "btn subtle sm";
+      dec.textContent = "Decline";
+      dec.addEventListener("click", () => p2pHost?.declinePeer(p.peerId));
+      const app = document.createElement("button");
+      app.className = "btn primary sm";
+      app.textContent = "Approve";
+      app.addEventListener("click", () => p2pHost?.approvePeer(p.peerId));
+      acts.appendChild(dec);
+      acts.appendChild(app);
+      row.appendChild(acts);
+      pendingList.appendChild(row);
+    }
+  } else {
+    pendingWrap.hidden = true;
+  }
+
+  const peersList = $("share-peers-list");
+  peersList.innerHTML = "";
+  if (p2pHostState.connected.length === 0) {
+    peersList.innerHTML = `<div class="collab-empty">No guests connected yet. Share the invite link above to collaborate in real time.</div>`;
+  } else {
+    for (const p of p2pHostState.connected) {
+      const row = document.createElement("div");
+      row.className = "collab-row";
+      row.innerHTML = `<div><strong>${escapeHtml(p.name)}</strong><div class="collab-row-meta">Connected ${escapeHtml(
+        formatRelativeAge(p.joinedAt)
+      )}</div></div>`;
+      const kick = document.createElement("button");
+      kick.className = "btn danger sm";
+      kick.textContent = "Kick";
+      kick.addEventListener("click", () => p2pHost?.kickPeer(p.peerId));
+      row.appendChild(kick);
+      peersList.appendChild(row);
+    }
+  }
+}
+
+async function startLiveSharing() {
+  if (tabRole !== "host" || !vm || !vmReady || !livebookReady) {
+    $("share-modal-msg").textContent =
+      tabRole === "peer"
+        ? "Switch to the Host tab to share this Livebook session."
+        : "Wait until Livebook finishes starting before sharing.";
+    return;
+  }
+  const btn = $("btn-share-start");
+  btn.disabled = true;
+  btn.textContent = "Creating room...";
+  $("share-modal-msg").textContent = "";
+
+  const hostName = $("inp-host-name").value.trim() || "Host";
+  localStorage.setItem("livemd_display_name", hostName);
+  const autoApprove = $("chk-auto-approve").checked;
+
+  try {
+    p2pHost = createP2pHost({
+      vm,
+      signalingBaseUrl: RUNTIME_CONFIG.collabSignalingUrl,
+      hostName,
+      port: 8080,
+      iframePort: 8081,
+      autoApprove,
+      getCurrentRoute: getCurrentLivebookRoute,
+      onStateChange: (st) => {
+        p2pHostState = st;
+        renderShareModalState();
+      },
+      onJoinRequest: ({ name, approve, decline }) => {
+        showToast(
+          "Collaboration request",
+          `${name} wants to join your Livebook session over P2P WebRTC.`,
+          {
+            accent: true,
+            durationMs: 0,
+            actions: [
+              {
+                label: "Decline",
+                onClick: (card) => {
+                  decline();
+                  card.remove();
+                },
+              },
+              {
+                label: "Approve",
+                primary: true,
+                onClick: (card) => {
+                  approve();
+                  card.remove();
+                },
+              },
+            ],
+          }
+        );
+      },
+      onError: (err) => {
+        showToast("Sharing notice", err?.message || String(err), { durationMs: 6000 });
+      },
+    });
+
+    p2pHostState = await p2pHost.start();
+    renderShareModalState();
+    showToast("Live sharing active", "Copy and send the invite link to collaborate peer-to-peer.", {
+      accent: true,
+      durationMs: 4000,
+    });
+  } catch (err) {
+    p2pHost?.stop();
+    p2pHost = null;
+    p2pHostState = null;
+    $("share-modal-msg").textContent = err?.message || String(err);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Start Live Sharing";
+  }
+}
+
+function stopLiveSharing(silent = false) {
+  if (!p2pHost) return;
+  p2pHost.stop();
+  p2pHost = null;
+  p2pHostState = null;
+  renderShareModalState();
+  if (!silent) {
+    showToast("Sharing stopped", "All P2P guest connections were closed.");
+  }
+}
+
+function startAsP2pGuest() {
+  tabRole = "p2p-guest";
+  $("btn-open-url").hidden = true;
+  $("btn-badge").hidden = true;
+  $("btn-share").hidden = true;
+  $("btn-files").hidden = true;
+  $("btn-terminal").hidden = true;
+  $("btn-settings").hidden = true;
+  $("btn-leave-p2p").hidden = false;
+
+  setTopStatus("busy", "P2P Guest");
+  $("boot-spinner").style.display = "none";
+  setBootHeadline("Ready to join shared Livebook session (P2P WebRTC)");
+  $("guest-join-panel").hidden = false;
+  $("boot-log").textContent =
+    "Room ID: " +
+    RUNTIME_CONFIG.joinRoomId +
+    "\nEnd-to-end encrypted DTLS WebRTC DataChannel. Zero local VM or disk space used.";
+
+  const savedName = localStorage.getItem("livemd_display_name") || `Guest-${Math.random().toString(36).slice(2, 6)}`;
+  $("inp-guest-name").value = savedName;
+  $("inp-guest-name").focus();
+
+  if (!RUNTIME_CONFIG.joinKeyB64) {
+    $("guest-join-msg").textContent = "Invite link is missing the #key= secret fragment. Ask the host for the full link.";
+    $("btn-guest-join").disabled = true;
+  }
+
+  const doJoin = async () => {
+    const guestName = $("inp-guest-name").value.trim() || "Guest";
+    localStorage.setItem("livemd_display_name", guestName);
+    $("btn-guest-join").disabled = true;
+    $("btn-guest-join").textContent = "Connecting...";
+    $("guest-join-msg").textContent = "";
+    $("boot-spinner").style.display = "inline-block";
+
+    p2pGuest?.disconnect();
+    p2pGuest = createP2pGuest({
+      roomId: RUNTIME_CONFIG.joinRoomId,
+      roomKeyB64: RUNTIME_CONFIG.joinKeyB64,
+      signalingBaseUrl: RUNTIME_CONFIG.collabSignalingUrl,
+      guestName,
+      onStatus: (msg) => {
+        setBootHeadline(msg);
+        logBoot(msg);
+      },
+      onApproved: ({ hostName, route }) => {
+        livebookReady = true;
+        setTopStatus("ready", `P2P, ${hostName}`);
+        mountLivebookRoute(route || "/");
+        showToast("Connected via P2P", `Collaborating inside ${hostName}'s Livebook.`, {
+          accent: true,
+          durationMs: 4000,
+        });
+      },
+      onDisconnected: (reason) => {
+        livebookReady = false;
+        p2pGuest = null;
+        setTopStatus("error", "Disconnected");
+        $("boot-screen").style.display = "flex";
+        $("iframe-host").style.display = "none";
+        livebookIframe = null;
+        $("boot-spinner").style.display = "none";
+        setBootHeadline(reason || "Disconnected from host.");
+        $("guest-join-msg").textContent = reason || "Disconnected from host.";
+        $("btn-guest-join").disabled = false;
+        $("btn-guest-join").textContent = "Reconnect";
+      },
+    });
+
+    try {
+      await p2pGuest.connect();
+    } catch (err) {
+      $("boot-spinner").style.display = "none";
+      $("guest-join-msg").textContent = err?.message || String(err);
+      $("btn-guest-join").disabled = false;
+      $("btn-guest-join").textContent = "Join Livebook";
+    }
+  };
+
+  $("btn-guest-join").addEventListener("click", doJoin);
+  $("inp-guest-name").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !$("btn-guest-join").disabled) doJoin();
+  });
+  $("btn-leave-p2p").addEventListener("click", () => {
+    p2pGuest?.disconnect("You left the live collaboration session.");
+  });
+}
+
 // ---------- Badge Generator ----------
 function updateBadgeGenerator() {
   const raw = $("inp-badge-url").value.trim() || "https://github.com/owner/repo/blob/main/tutorial.livemd";
@@ -2039,6 +2465,7 @@ function initUI() {
   $("ico-open-url").innerHTML = ICONS.open;
   $("ico-badge").innerHTML = ICONS.badge;
   $("ico-home").innerHTML = ICONS.home;
+  $("ico-share").innerHTML = ICONS.share;
   $("ico-files").innerHTML = ICONS.folder;
   $("ico-files-head").innerHTML = ICONS.folder;
   $("ico-terminal").innerHTML = ICONS.terminal;
@@ -2148,6 +2575,7 @@ function initUI() {
 
   // Settings drawer
   const toggleSettings = async () => {
+    if (tabRole === "p2p-guest") return;
     const opening = $("settings-drawer").hidden;
     closeSideDrawers();
     if (opening) {
@@ -2330,11 +2758,39 @@ function initUI() {
     setTimeout(() => ($("btn-copy-badge-md").textContent = "Copy Markdown"), 1100);
   });
 
+  // Share Modal (P2P WebRTC)
+  $("inp-host-name").value = localStorage.getItem("livemd_display_name") || "Host";
+  $("btn-share").addEventListener("click", () => {
+    $("share-modal-msg").textContent = "";
+    renderShareModalState();
+    $("modal-share").hidden = false;
+  });
+  $("btn-modal-share-close").addEventListener("click", () => ($("modal-share").hidden = true));
+  $("modal-share").addEventListener("click", (e) => {
+    if (e.target === $("modal-share")) $("modal-share").hidden = true;
+  });
+  $("btn-share-start").addEventListener("click", startLiveSharing);
+  $("btn-share-stop").addEventListener("click", () => stopLiveSharing(false));
+  $("chk-auto-approve-live").addEventListener("change", () => {
+    p2pHost?.setAutoApprove($("chk-auto-approve-live").checked);
+  });
+  $("btn-copy-share-link").addEventListener("click", async () => {
+    await navigator.clipboard.writeText($("out-share-link").value).catch(() => {});
+    $("btn-copy-share-link").textContent = "Copied!";
+    setTimeout(() => ($("btn-copy-share-link").textContent = "Copy Link"), 1100);
+  });
+
+  window.addEventListener("beforeunload", () => {
+    p2pHost?.stop();
+    p2pGuest?.disconnect();
+  });
+
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       $("modal-open").hidden = true;
       $("modal-badge").hidden = true;
       $("modal-backup").hidden = true;
+      $("modal-share").hidden = true;
       closeSideDrawers();
     }
   });
@@ -2342,5 +2798,9 @@ function initUI() {
 
 // ---------- Bootstrap ----------
 initUI();
-requestBrowserPersistence();
-electTabRoleAndBoot();
+if (RUNTIME_CONFIG.joinRoomId) {
+  startAsP2pGuest();
+} else {
+  requestBrowserPersistence();
+  electTabRoleAndBoot();
+}

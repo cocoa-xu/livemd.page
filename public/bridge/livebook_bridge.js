@@ -306,7 +306,7 @@ async function readServerWsFrame(sb) {
   return { fin, opcode, payload };
 }
 
-async function openGuestWebSocket(vm, port, path, protocols, origin, cookieJar, clientPort, hostHeader) {
+export async function openGuestWebSocket(vm, port, path, protocols, origin, cookieJar, clientPort, hostHeader) {
   const sock = await vm.connect(port);
   const writer = sock.writable.getWriter();
   const sb = new StreamBuffer(sock.readable.getReader());

@@ -8,9 +8,13 @@ const STORE_NAME = "session";
 const SLOT_KEY = "current";
 
 const LS_MAC = "livemd_net_mac";
+const LS_MAC_CUSTOM = "livemd_net_mac_custom";
 const LS_PINNED_MANIFEST = "livemd_pinned_manifest_v1";
 const LS_FRESH_BOOT = "livemd_fresh_boot_once";
 const LS_UI_STATE = "livemd_ui_state_v1";
+const PREBOOT_CACHE_NAME = "livemd_preboot_v1";
+
+export const PREBOOT_DEFAULT_MAC = "02:4c:69:76:65:01";
 
 function openSessionDb() {
   return new Promise((resolve, reject) => {
@@ -100,19 +104,106 @@ export function generateLocalMac() {
 }
 
 export function getOrCreateNetMac() {
+  const custom = localStorage.getItem(LS_MAC_CUSTOM) === "1";
   const saved = localStorage.getItem(LS_MAC);
-  if (saved && /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(saved)) {
+  if (custom && saved && /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(saved)) {
     return saved.toLowerCase();
   }
-  const mac = generateLocalMac();
-  localStorage.setItem(LS_MAC, mac);
-  return mac;
+  localStorage.setItem(LS_MAC, PREBOOT_DEFAULT_MAC);
+  return PREBOOT_DEFAULT_MAC;
 }
 
 export function randomizeNetMac() {
   const mac = generateLocalMac();
   localStorage.setItem(LS_MAC, mac);
+  localStorage.setItem(LS_MAC_CUSTOM, "1");
   return mac;
+}
+
+export function resetNetMacToDefault() {
+  localStorage.setItem(LS_MAC, PREBOOT_DEFAULT_MAC);
+  localStorage.removeItem(LS_MAC_CUSTOM);
+  return PREBOOT_DEFAULT_MAC;
+}
+
+export async function fetchPrebootSnapshotBytes(preboot, onProgress = null) {
+  if (!preboot?.url) throw new Error("Missing preboot URL");
+  const url = preboot.url;
+
+  if (typeof caches !== "undefined") {
+    try {
+      const cache = await caches.open(PREBOOT_CACHE_NAME);
+      const hit = await cache.match(url);
+      if (hit && hit.ok) {
+        onProgress?.({ cached: true, loaded: preboot.bytes || 0, total: preboot.bytes || 0 });
+        const bytes = new Uint8Array(await hit.arrayBuffer());
+        if (!preboot.bytes || bytes.byteLength === preboot.bytes) {
+          return { bytes, cached: true };
+        }
+        await cache.delete(url).catch(() => {});
+      }
+    } catch {}
+  }
+
+  const res = await fetch(url, { mode: "cors", cache: "force-cache" });
+  if (!res.ok) throw new Error(`Preboot snapshot HTTP ${res.status}`);
+
+  const total = Number(res.headers.get("content-length")) || preboot.bytes || 0;
+  let bytes;
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let loaded = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength) {
+        chunks.push(value);
+        loaded += value.byteLength;
+        onProgress?.({ cached: false, loaded, total });
+      }
+    }
+    bytes = new Uint8Array(loaded);
+    let off = 0;
+    for (const c of chunks) {
+      bytes.set(c, off);
+      off += c.byteLength;
+    }
+  } else {
+    bytes = new Uint8Array(await res.arrayBuffer());
+    onProgress?.({ cached: false, loaded: bytes.byteLength, total: bytes.byteLength });
+  }
+
+  if (typeof caches !== "undefined") {
+    try {
+      const cache = await caches.open(PREBOOT_CACHE_NAME);
+      const keys = await cache.keys();
+      for (const k of keys) {
+        if (k.url !== url) await cache.delete(k).catch(() => {});
+      }
+      await cache.put(
+        url,
+        new Response(bytes, {
+          status: 200,
+          headers: { "Content-Type": "application/octet-stream", "Cache-Control": "public, max-age=31536000, immutable" },
+        })
+      );
+    } catch {}
+  }
+
+  return { bytes, cached: false };
+}
+
+export async function evictPrebootCache(url = null) {
+  if (typeof caches === "undefined") return;
+  try {
+    const cache = await caches.open(PREBOOT_CACHE_NAME);
+    if (url) {
+      await cache.delete(url);
+    } else {
+      for (const k of await cache.keys()) await cache.delete(k);
+    }
+  } catch {}
 }
 
 export function saveUiState(state) {

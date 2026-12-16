@@ -35,12 +35,21 @@ const defaultWisp = local
   ? `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.hostname}:8091/`
   : "wss://wisp.livemd.page/";
 
+const defaultCollabSignal = local
+  ? `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.hostname}:8092/`
+  : "wss://collab.livemd.page/";
+
 let wispOverride = params.get("wisp");
 if (wispOverride === "0" || wispOverride === "off" || wispOverride === "false") {
   wispOverride = "";
 }
 
+const collabOverride = params.get("collab");
 const cpusParam = Number(params.get("cpus"));
+
+const hashParams = new URLSearchParams(location.hash.replace(/^#/, ""));
+const joinRoomId = (params.get("join") || "").trim();
+const joinKeyB64 = (hashParams.get("key") || "").trim();
 
 export const RUNTIME_CONFIG = {
   isLocal: local,
@@ -53,6 +62,10 @@ export const RUNTIME_CONFIG = {
   },
   defaultWispUrl: defaultWisp,
   wispOverride,
+  collabSignalingUrl: collabOverride || defaultCollabSignal,
+  joinRoomId,
+  joinKeyB64,
+  noPreboot: params.get("preboot") === "0",
   fetchRoutes:
     params.get("routes") === "0"
       ? undefined
