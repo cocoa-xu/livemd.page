@@ -848,10 +848,23 @@ function spawnGuestShell(cols = 80, rows = 18, kind = "bash") {
 }
 
 // ---------- Livebook Iframe & Initial Route ----------
+function stripInternalRouteParams(rawRoute) {
+  try {
+    const raw = String(rawRoute || "/");
+    const norm = raw.startsWith("/") ? raw : `/${raw}`;
+    const u = new URL(norm, location.origin);
+    u.searchParams.delete("__p2p");
+    const q = u.searchParams.toString();
+    return (u.pathname || "/") + (q ? `?${q}` : "") + (u.hash || "");
+  } catch {
+    return "/";
+  }
+}
+
 function mountLivebookRoute(route = "/") {
   const host = $("iframe-host");
   const boot = $("boot-screen");
-  const norm = route.startsWith("/") ? route : `/${route}`;
+  const norm = stripInternalRouteParams(route);
   let targetUrl = `/livebook${norm}`;
   if (tabRole === "p2p-guest" && activeP2pSid) {
     const sep = targetUrl.includes("?") ? "&" : "?";
@@ -893,8 +906,14 @@ async function openInitialNotebookOrHome() {
 
   // Open welcome.livemd on first fresh visit, or Livebook home on return visits
   const savedUi = loadUiState();
-  if (tabRole === "host" && savedUi?.lastRoute && savedUi.lastRoute !== "/") {
-    mountLivebookRoute(savedUi.lastRoute);
+  const rawSavedRoute = String(savedUi?.lastRoute || "");
+  const isPoisonedP2pRoute = /(?:^|[?&])__p2p=/.test(rawSavedRoute);
+  const cleanSavedRoute = isPoisonedP2pRoute ? "" : stripInternalRouteParams(rawSavedRoute);
+  if (isPoisonedP2pRoute) {
+    saveUiState({ lastRoute: "/" });
+  }
+  if (tabRole === "host" && cleanSavedRoute && cleanSavedRoute !== "/") {
+    mountLivebookRoute(cleanSavedRoute);
   } else {
     mountLivebookRoute(`/open?path=${encodeURIComponent(WELCOME_PATH)}`);
   }
@@ -1527,13 +1546,15 @@ function getCurrentLivebookRoute() {
   try {
     const loc = livebookIframe?.contentWindow?.location;
     if (loc?.pathname?.startsWith("/livebook")) {
-      return (loc.pathname.slice("/livebook".length) || "/") + (loc.search || "");
+      const raw = (loc.pathname.slice("/livebook".length) || "/") + (loc.search || "");
+      return stripInternalRouteParams(raw);
     }
   } catch {}
   return "/";
 }
 
 function persistUiState() {
+  if (tabRole !== "host") return;
   saveUiState({ lastRoute: getCurrentLivebookRoute() });
 }
 

@@ -211,6 +211,7 @@ self.addEventListener("message", (event) => {
 
   if (msg.type === "livebook-bridge-register") {
     hostClientId = event.source && event.source.id ? event.source.id : hostClientId;
+    if (hostClientId) unregisterP2pClient(hostClientId);
     if (msg.transport) bridgeTransport = msg.transport;
     if (msg.shimSourceUrl) shimSourceUrl = msg.shimSourceUrl;
     if (event.ports && event.ports[0]) {
