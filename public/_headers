@@ -32,8 +32,11 @@
 /bridge/*
   Cache-Control: public, max-age=0, must-revalidate
 
+/collab/*
+  Cache-Control: public, max-age=0, must-revalidate
+
 /vendor/*
-  Cache-Control: public, max-age=31536000, immutable
+  Cache-Control: public, max-age=0, must-revalidate
 
 /unkernel/*
-  Cache-Control: public, max-age=31536000, immutable
+  Cache-Control: public, max-age=0, must-revalidate
