@@ -833,6 +833,24 @@ input[type="text"]:focus, input[type="url"]:focus, input[type="password"]:focus,
 }
 .guest-join-panel[hidden] { display: none; }
 
+.share-sub-box {
+  margin-top: 6px;
+  padding: 10px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+}
+.share-scope-banner {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
 @media (max-width: 720px) {
   .tb-hide-sm, .tb-hide-md { display: none !important; }
   .brand-name { font-size: 12.5px; }

@@ -150,6 +150,8 @@ let p2pHost = null;
 let p2pGuest = null;
 let p2pHostState = null;
 let activeP2pSid = "";
+let guestHomeRoute = "/";
+let selectedShareMode = "full"; // "app" | "full"
 let vmSuspended = false;
 let suspendInProgress = false;
 
@@ -2222,6 +2224,72 @@ function fitTerminal() {
 }
 
 // ---------- P2P WebRTC Live Collaboration (Host & Guest) ----------
+function extractAppSlugFromRoute(route) {
+  const m = /^\/apps\/([^/?#]+)/.exec(String(route || ""));
+  return m ? decodeURIComponent(m[1]) : "";
+}
+
+async function discoverDeployedApps() {
+  const slugs = new Set();
+  const curSlug = extractAppSlugFromRoute(getCurrentLivebookRoute());
+  if (curSlug) slugs.add(curSlug);
+
+  if (tabRole === "host" && vm && vmReady && livebookReady) {
+    try {
+      const r = await vm.fetch("http://127.0.0.1:8080/apps");
+      if (r.status === 200) {
+        const html = await r.text();
+        const re = /href="\/livebook\/apps\/([a-zA-Z0-9._-]+)(?:\/|")/g;
+        let m;
+        while ((m = re.exec(html)) !== null) {
+          if (m[1] && m[1] !== "new" && m[1] !== "authenticate") {
+            slugs.add(decodeURIComponent(m[1]));
+          }
+        }
+      }
+    } catch {}
+  }
+  return Array.from(slugs);
+}
+
+function setShareModeUi(mode) {
+  selectedShareMode = mode === "app" ? "app" : "full";
+  document.querySelectorAll("#seg-share-mode [data-mode]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.mode === selectedShareMode);
+  });
+  $("share-app-options").hidden = selectedShareMode !== "app";
+  $("share-full-hint").hidden = selectedShareMode === "app";
+  // App-Only public sharing defaults to auto-approve; Full notebook sharing defaults to manual approval
+  $("chk-auto-approve").checked = selectedShareMode === "app";
+}
+
+async function populateShareAppsSelector(preferredSlug = "") {
+  const sel = $("sel-share-app");
+  const slugs = await discoverDeployedApps();
+  sel.innerHTML = "";
+  for (const s of slugs) {
+    const opt = document.createElement("option");
+    opt.value = `app:${s}`;
+    opt.textContent = `App: ${s} (/apps/${s})`;
+    sel.appendChild(opt);
+  }
+  const allOpt = document.createElement("option");
+  allOpt.value = "apps:*";
+  allOpt.textContent = "All deployed apps (/apps)";
+  sel.appendChild(allOpt);
+
+  $("share-app-empty-hint").hidden = slugs.length > 0;
+
+  if (preferredSlug && slugs.includes(preferredSlug)) {
+    sel.value = `app:${preferredSlug}`;
+  } else if (slugs.length > 0) {
+    sel.value = `app:${slugs[0]}`;
+  } else {
+    sel.value = "apps:*";
+  }
+  return slugs;
+}
+
 function renderShareModalState() {
   const active = Boolean(p2pHost && p2pHostState?.active);
   $("share-setup-view").hidden = active;
@@ -2239,6 +2307,15 @@ function renderShareModalState() {
   }
 
   if (!active) return;
+
+  const banner = $("share-scope-banner");
+  if (p2pHostState.shareMode === "app" && p2pHostState.appSlug) {
+    banner.textContent = `App-Only Mode: sharing "${p2pHostState.appSlug}" (/apps/${p2pHostState.appSlug}). Notebooks and settings are blocked.`;
+  } else if (p2pHostState.shareMode === "apps") {
+    banner.textContent = "App-Only Mode: sharing all deployed apps (/apps). Notebooks and settings are blocked.";
+  } else {
+    banner.textContent = "Full Livebook Collaboration Mode: guests can edit and run notebooks with you.";
+  }
 
   $("out-share-link").value = p2pHostState.inviteUrl;
   $("chk-auto-approve-live").checked = Boolean(p2pHostState.autoApprove);
@@ -2309,6 +2386,19 @@ async function startLiveSharing() {
   const hostName = $("inp-host-name").value.trim() || "Host";
   localStorage.setItem("livemd_display_name", hostName);
   const autoApprove = $("chk-auto-approve").checked;
+  const allowSource = $("chk-allow-source").checked;
+
+  let shareMode = "full";
+  let appSlug = "";
+  if (selectedShareMode === "app") {
+    const val = $("sel-share-app").value || "apps:*";
+    if (val.startsWith("app:")) {
+      shareMode = "app";
+      appSlug = val.slice(4);
+    } else {
+      shareMode = "apps";
+    }
+  }
 
   try {
     p2pHost = createP2pHost({
@@ -2318,6 +2408,9 @@ async function startLiveSharing() {
       port: 8080,
       iframePort: 8081,
       autoApprove,
+      shareMode,
+      appSlug,
+      allowSource,
       getCurrentRoute: getCurrentLivebookRoute,
       onStateChange: (st) => {
         p2pHostState = st;
@@ -2429,15 +2522,31 @@ function startAsP2pGuest() {
         setBootHeadline(msg);
         logBoot(msg);
       },
-      onApproved: ({ hostName, route, p2pSid }) => {
+      onApproved: ({ hostName, route, p2pSid, shareMode, appSlug }) => {
         activeP2pSid = p2pSid || "";
+        guestHomeRoute = route || "/";
         livebookReady = true;
-        setTopStatus("ready", `P2P, ${hostName}`);
-        mountLivebookRoute(route || "/");
-        showToast("Connected via P2P", `Collaborating inside ${hostName}'s Livebook.`, {
-          accent: true,
-          durationMs: 4000,
-        });
+        if (shareMode === "app" && appSlug) {
+          setTopStatus("ready", `App: ${appSlug} (P2P)`);
+          $("btn-lb-home").hidden = true;
+          showToast("Connected to App (P2P)", `Using ${hostName}'s "${appSlug}" Livebook app.`, {
+            accent: true,
+            durationMs: 4000,
+          });
+        } else if (shareMode === "apps") {
+          setTopStatus("ready", `Apps (P2P, ${hostName})`);
+          showToast("Connected to Apps (P2P)", `Viewing ${hostName}'s deployed Livebook apps.`, {
+            accent: true,
+            durationMs: 4000,
+          });
+        } else {
+          setTopStatus("ready", `P2P, ${hostName}`);
+          showToast("Connected via P2P", `Collaborating inside ${hostName}'s Livebook.`, {
+            accent: true,
+            durationMs: 4000,
+          });
+        }
+        mountLivebookRoute(guestHomeRoute);
       },
       onDisconnected: (reason) => {
         activeP2pSid = "";
@@ -2540,7 +2649,7 @@ function initUI() {
 
   $("btn-theme").addEventListener("click", () => applyTheme(currentTheme === "dark" ? "light" : "dark"));
   $("btn-lb-home").addEventListener("click", () => {
-    if (livebookReady) mountLivebookRoute("/");
+    if (livebookReady) mountLivebookRoute(tabRole === "p2p-guest" ? guestHomeRoute : "/");
   });
 
   // Files drawer
@@ -2791,10 +2900,19 @@ function initUI() {
 
   // Share Modal (P2P WebRTC)
   $("inp-host-name").value = localStorage.getItem("livemd_display_name") || "Host";
-  $("btn-share").addEventListener("click", () => {
+  document.querySelectorAll("#seg-share-mode [data-mode]").forEach((b) => {
+    b.addEventListener("click", () => setShareModeUi(b.dataset.mode));
+  });
+  $("btn-refresh-apps").addEventListener("click", () => populateShareAppsSelector());
+  $("btn-share").addEventListener("click", async () => {
     $("share-modal-msg").textContent = "";
     renderShareModalState();
     $("modal-share").hidden = false;
+    if (!p2pHost || !p2pHostState?.active) {
+      const curSlug = extractAppSlugFromRoute(getCurrentLivebookRoute());
+      await populateShareAppsSelector(curSlug);
+      setShareModeUi(curSlug ? "app" : selectedShareMode);
+    }
   });
   $("btn-modal-share-close").addEventListener("click", () => ($("modal-share").hidden = true));
   $("modal-share").addEventListener("click", (e) => {

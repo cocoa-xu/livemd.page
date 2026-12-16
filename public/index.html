@@ -387,17 +387,43 @@
       <div class="modal-body">
         <div id="share-setup-view">
           <p class="field-hint">
-            Invite others to collaborate directly inside your browser Livebook. All notebook traffic flows peer-to-peer over DTLS-encrypted WebRTC DataChannels, and the invite secret stays in the URL fragment so our signaling server never sees it.
+            All traffic flows peer-to-peer over DTLS-encrypted WebRTC DataChannels, and the invite secret stays in the URL fragment so our signaling server never sees it.
           </p>
+
+          <label class="field-label" style="margin-top:8px;">What to share</label>
+          <div class="seg-tabs" id="seg-share-mode" style="width:100%;">
+            <button class="seg-tab" data-mode="app" type="button" style="flex:1;">App Only (Safe)</button>
+            <button class="seg-tab active" data-mode="full" type="button" style="flex:1;">Full Livebook</button>
+          </div>
+
+          <div id="share-app-options" class="share-sub-box" hidden>
+            <div class="setting-head">
+              <label class="field-label" for="sel-share-app" style="margin:0;">Deployed Livebook App</label>
+              <button id="btn-refresh-apps" class="btn subtle sm" type="button">Refresh Apps</button>
+            </div>
+            <select id="sel-share-app" class="clean-select" style="width:100%;margin-top:6px;"></select>
+            <div id="share-app-empty-hint" class="field-hint" style="margin-top:6px;" hidden>
+              No deployed Livebook apps detected yet. Open a notebook and click Deploy (rocket icon) to deploy an app first, or pick "All deployed apps".
+            </div>
+            <label class="check-row" style="margin-top:8px;">
+              <input id="chk-allow-source" type="checkbox" />
+              <span>Allow visitors to view app notebook source (/source)</span>
+            </label>
+            <p class="field-hint" style="margin-top:6px;">
+              Visitors can only use the selected deployed app. Access to notebooks, code editing, Settings, Hubs, and Secrets is blocked on the Host before reaching Livebook.
+            </p>
+          </div>
+
+          <div id="share-full-hint" class="field-hint" style="margin-top:6px;">
+            Collaborators can edit and run notebooks inside Livebook with their own cursor, and cannot access your Settings drawer, Terminal drawer, or OPFS backups.
+          </div>
+
           <label class="field-label" for="inp-host-name" style="margin-top:8px;">Your host display name</label>
           <input id="inp-host-name" type="text" maxlength="40" placeholder="Host" />
           <label class="check-row" style="margin-top:8px;">
             <input id="chk-auto-approve" type="checkbox" />
-            <span>Auto-approve anyone with the invite link (off prompts you before each guest joins)</span>
+            <span>Auto-approve anyone with the invite link (off prompts you before each visitor joins)</span>
           </label>
-          <p class="field-hint" style="margin-top:6px;">
-            Guests can edit and run notebooks inside Livebook with their own cursor, and cannot access your Settings, Terminal drawer, or OPFS backup controls. Keep this Host tab open while sharing.
-          </p>
           <div id="share-modal-msg" class="modal-msg"></div>
           <div class="inline-actions" style="justify-content:flex-end;margin-top:6px;">
             <button id="btn-share-start" class="btn primary" type="button">Start Live Sharing</button>
@@ -405,6 +431,7 @@
         </div>
 
         <div id="share-live-view" hidden>
+          <div id="share-scope-banner" class="share-scope-banner"></div>
           <label class="field-label" for="out-share-link">Invite link (secret key stays in #fragment)</label>
           <div class="input-row">
             <input id="out-share-link" type="text" readonly />

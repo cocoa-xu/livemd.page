@@ -124,8 +124,11 @@ function appendP2pParam(pathOrUrl, sid) {
 }
 
 function extractSessionIdFromPath(strippedPath) {
-  const m = /^\/(?:public\/)?sessions\/(?!node\/)([a-z0-9]{8,})(?:\/|\?|$)/i.exec(strippedPath || "");
-  return m ? m[1] : "";
+  const p = strippedPath || "";
+  const m1 = /^\/(?:public\/)?sessions\/(?!node\/)([a-z0-9]{8,})(?:\/|\?|$)/i.exec(p);
+  if (m1) return m1[1];
+  const m2 = /^\/apps\/[^/]+\/sessions\/([a-z0-9]{8,})(?:\/|\?|$)/i.exec(p);
+  return m2 ? m2[1] : "";
 }
 
 function unregisterP2pClient(clientId) {

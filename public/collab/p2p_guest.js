@@ -374,6 +374,8 @@ export function createP2pGuest({
                 hostName: ctrl.hostName || "Host",
                 route: ctrl.route || "/",
                 p2pSid,
+                shareMode: ctrl.shareMode || "full",
+                appSlug: ctrl.appSlug || "",
               });
               return;
             }

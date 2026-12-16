@@ -23,6 +23,94 @@ import {
 const utf8Enc = new TextEncoder();
 const utf8Dec = new TextDecoder();
 
+// Normalize and validate a Livebook request path against the Host's shareScope.
+// Returns { action: "allow" } | { action: "redirect", location } | { action: "deny", reason }.
+export function evaluateShareAccess(rawPath, { shareMode = "full", appSlug = "", allowSource = false } = {}) {
+  if (shareMode === "full") return { action: "allow" };
+
+  let decoded;
+  try {
+    decoded = decodeURIComponent(String(rawPath || "/"));
+  } catch {
+    return { action: "deny", reason: "Malformed request path" };
+  }
+  if (decoded.includes("..") || decoded.includes("\\")) {
+    return { action: "deny", reason: "Invalid path traversal" };
+  }
+
+  let pathname;
+  try {
+    pathname = new URL(String(rawPath || "/"), "http://local").pathname;
+  } catch {
+    return { action: "deny", reason: "Invalid URL" };
+  }
+  pathname = pathname.replace(/\/+/g, "/");
+  const cleanSlug = String(appSlug || "").trim();
+
+  // Static & public assets required by Livebook Apps and Kino widgets
+  if (
+    pathname.startsWith("/assets/") ||
+    pathname.startsWith("/images/") ||
+    pathname.startsWith("/favicons/") ||
+    pathname.startsWith("/iframe/") ||
+    pathname.startsWith("/public/sessions/") ||
+    pathname === "/public/health" ||
+    pathname.startsWith("/live/") ||
+    pathname.startsWith("/socket/")
+  ) {
+    return { action: "allow" };
+  }
+
+  if (shareMode === "app" && cleanSlug) {
+    const appBase = `/apps/${cleanSlug}`;
+    if (pathname === "/" || pathname === "/apps" || pathname === "/apps/") {
+      return { action: "redirect", location: appBase };
+    }
+    if (pathname === appBase || pathname === `${appBase}/` || pathname.startsWith(`${appBase}/`)) {
+      if (!allowSource && /^\/apps\/[^/]+\/sessions\/[^/]+\/source(?:\/|$)/.test(pathname)) {
+        return { action: "deny", reason: "App source viewing is disabled by host" };
+      }
+      return { action: "allow" };
+    }
+    return { action: "deny", reason: `This invite is restricted to the "${cleanSlug}" app only.` };
+  }
+
+  if (shareMode === "apps") {
+    if (pathname === "/") {
+      return { action: "redirect", location: "/apps" };
+    }
+    if (pathname === "/apps" || pathname === "/apps/" || pathname.startsWith("/apps/")) {
+      if (!allowSource && /^\/apps\/[^/]+\/sessions\/[^/]+\/source(?:\/|$)/.test(pathname)) {
+        return { action: "deny", reason: "App source viewing is disabled by host" };
+      }
+      return { action: "allow" };
+    }
+    return { action: "deny", reason: "This invite is restricted to deployed Livebook apps only." };
+  }
+
+  return { action: "deny", reason: "Forbidden by host share policy" };
+}
+
+// Inspect Phoenix LiveView phx_join messages on /live/websocket to prevent cross-app live_navigate
+export function isWsClientFrameAllowed(textData, scope) {
+  if (!scope || scope.shareMode === "full") return true;
+  if (typeof textData !== "string" || !textData.includes("phx_join")) return true;
+  try {
+    const parsed = JSON.parse(textData);
+    if (!Array.isArray(parsed) || parsed[3] !== "phx_join") return true;
+    const payload = parsed[4];
+    const targetUrl = payload?.url || payload?.redirect;
+    if (!targetUrl) return true;
+    let p = new URL(targetUrl, "http://local").pathname;
+    if (p === "/livebook") p = "/";
+    else if (p.startsWith("/livebook/")) p = p.slice("/livebook".length);
+    const verdict = evaluateShareAccess(p, scope);
+    return verdict.action === "allow";
+  } catch {
+    return true;
+  }
+}
+
 export function createP2pHost({
   vm,
   signalingBaseUrl,
@@ -30,6 +118,9 @@ export function createP2pHost({
   port = 8080,
   iframePort = 8081,
   autoApprove = false,
+  shareMode = "full", // "app" | "apps" | "full"
+  appSlug = "",
+  allowSource = false,
   getCurrentRoute = () => "/",
   onStateChange = () => {},
   onJoinRequest = () => {},
@@ -47,6 +138,21 @@ export function createP2pHost({
   let stopped = false;
   let autoApproveFlag = Boolean(autoApprove);
   let displayHostName = String(hostName || "Host").slice(0, 40);
+  const shareScope = {
+    shareMode: shareMode === "app" || shareMode === "apps" ? shareMode : "full",
+    appSlug: String(appSlug || "").trim(),
+    allowSource: Boolean(allowSource),
+  };
+
+  function getLandingRoute() {
+    if (shareScope.shareMode === "app" && shareScope.appSlug) {
+      return `/apps/${shareScope.appSlug}`;
+    }
+    if (shareScope.shareMode === "apps") {
+      return "/apps";
+    }
+    return getCurrentRoute() || "/";
+  }
 
   const inviteUrl = `${location.origin}/?join=${encodeURIComponent(roomId)}#key=${encodeURIComponent(roomKeyB64)}`;
 
@@ -69,6 +175,9 @@ export function createP2pHost({
       inviteUrl,
       hostName: displayHostName,
       autoApprove: autoApproveFlag,
+      shareMode: shareScope.shareMode,
+      appSlug: shareScope.appSlug,
+      allowSource: shareScope.allowSource,
       connected,
       pending,
     };
@@ -115,7 +224,9 @@ export function createP2pHost({
     p.mux.sendCtrl({
       op: "approved",
       hostName: displayHostName,
-      route: getCurrentRoute() || "/",
+      route: getLandingRoute(),
+      shareMode: shareScope.shareMode,
+      appSlug: shareScope.appSlug,
     });
     emitState();
     return true;
@@ -137,14 +248,49 @@ export function createP2pHost({
 
   async function executeGuestHttp(peer, reqMeta, bodyBytes) {
     const id = reqMeta.id;
+    const reqPath = reqMeta.path || "/";
+    const verdict = evaluateShareAccess(reqPath, shareScope);
+    if (verdict.action === "redirect") {
+      if (!peer.mux?.isOpen()) return;
+      peer.mux.sendCtrl({
+        op: "http-res",
+        id,
+        status: 302,
+        statusText: "Found",
+        headers: [["Location", verdict.location]],
+        hasBody: false,
+      });
+      return;
+    }
+    if (verdict.action === "deny") {
+      if (!peer.mux?.isOpen()) return;
+      const appHome = shareScope.shareMode === "app" && shareScope.appSlug ? `/livebook/apps/${shareScope.appSlug}` : "/livebook/apps";
+      const html = utf8Enc.encode(
+        `<!doctype html><meta charset="utf-8"><title>Restricted App Session</title>` +
+          `<body style="font-family:system-ui,sans-serif;padding:48px 24px;text-align:center;color:#0f172a;">` +
+          `<h2>App-Only Shared Session</h2><p>${verdict.reason}</p>` +
+          `<p><a href="${appHome}" style="color:#4f46e5;">Return to Shared App</a></p></body>`
+      );
+      peer.mux.sendCtrl({
+        op: "http-res",
+        id,
+        status: 403,
+        statusText: "Forbidden",
+        headers: [["Content-Type", "text/html; charset=utf-8"]],
+        hasBody: true,
+      });
+      peer.mux.sendChunks(FRAME_HTTP_RES, id, html);
+      return;
+    }
+
     try {
-      const targetPort = reqMeta.path && reqMeta.path.startsWith("/iframe/") ? iframePort : port;
+      const targetPort = reqPath.startsWith("/iframe/") ? iframePort : port;
       const res = await guestHttpRequest(
         vm,
         targetPort,
         {
           method: reqMeta.method || "GET",
-          path: reqMeta.path || "/",
+          path: reqPath,
           headers: reqMeta.headers || [],
           body: bodyBytes && bodyBytes.byteLength > 0 ? bodyBytes : null,
         },
@@ -176,6 +322,15 @@ export function createP2pHost({
 
   function handleGuestWsOpen(peer, msg) {
     const wsId = msg.id;
+    const wsPath = msg.path || "/live/websocket";
+    if (
+      shareScope.shareMode !== "full" &&
+      !wsPath.startsWith("/live/websocket") &&
+      !wsPath.startsWith("/socket/websocket")
+    ) {
+      peer.mux?.sendCtrl({ op: "ws-close", id: wsId, code: 4403, reason: "Restricted by host share policy", wasClean: true });
+      return;
+    }
     const mc = new MessageChannel();
     const localPort = mc.port1;
     const entry = { port: localPort, chunks: [] };
@@ -310,7 +465,23 @@ export function createP2pHost({
               const buf = full.buffer.slice(full.byteOffset, full.byteOffset + full.byteLength);
               w.port.postMessage({ type: "send", binary: true, data: buf }, [buf]);
             } else {
-              w.port.postMessage({ type: "send", binary: false, data: utf8Dec.decode(full) });
+              const txt = utf8Dec.decode(full);
+              if (!isWsClientFrameAllowed(txt, shareScope)) {
+                peer.wsMap.delete(frame.streamId);
+                try {
+                  w.port.postMessage({ type: "close", code: 4403, reason: "Restricted by host share policy" });
+                  w.port.close();
+                } catch {}
+                peer.mux?.sendCtrl({
+                  op: "ws-close",
+                  id: frame.streamId,
+                  code: 4403,
+                  reason: "Restricted to shared app",
+                  wasClean: true,
+                });
+                return;
+              }
+              w.port.postMessage({ type: "send", binary: false, data: txt });
             }
           }
         }
