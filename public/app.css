@@ -303,25 +303,175 @@ html, body {
 /* ---------- Drawers (Terminal bottom + Files / Settings right) ---------- */
 .term-drawer {
   height: 280px;
+  min-height: 150px;
+  max-height: 75vh;
   flex: none;
   display: flex;
   flex-direction: column;
   border-top: 1px solid var(--border);
   background: var(--surface);
   z-index: 30;
+  position: relative;
 }
 .term-drawer[hidden] { display: none; }
+
+.term-resize-handle {
+  position: absolute;
+  top: -3px;
+  left: 0;
+  right: 0;
+  height: 6px;
+  cursor: ns-resize;
+  z-index: 5;
+}
+.term-resize-handle:hover::after,
+.term-resize-handle.dragging::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--accent);
+}
+
+.term-bar {
+  height: 30px;
+  padding: 0 8px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-subtle);
+  user-select: none;
+}
+
+.term-tabs-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.term-tabs-wrap::-webkit-scrollbar { display: none; }
+
+.term-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.term-tab {
+  height: 22px;
+  padding: 0 6px 0 8px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11.2px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.term-tab:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.term-tab.active {
+  background: var(--surface);
+  border-color: var(--border);
+  color: var(--text);
+  font-weight: 600;
+}
+.term-tab-close {
+  width: 15px;
+  height: 15px;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+}
+.term-tab-close:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.term-add-btn {
+  width: 22px;
+  height: 22px;
+  flex: none;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+}
+.term-add-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.term-bar-actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.term-mini-btn {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-soft);
+  font-family: var(--font-sans);
+  font-size: 11.2px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.term-mini-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
 
 .term-mount {
   flex: 1 1 auto;
   min-height: 0;
-  padding: 6px 10px;
+  position: relative;
   overflow: hidden;
-  background: var(--code-bg);
+  background: var(--surface);
 }
-.term-mount .xterm,
-.term-mount .xterm-viewport {
-  background: transparent !important;
+.term-pane {
+  position: absolute;
+  inset: 0;
+  padding: 6px 10px;
+  display: none;
+}
+.term-pane.active {
+  display: block;
+}
+.term-pane .xterm {
+  height: 100%;
 }
 
 .side-drawer {

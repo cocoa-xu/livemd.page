@@ -104,17 +104,17 @@
       <div id="iframe-host" class="iframe-host" style="display:none;"></div>
     </section>
 
-    <!-- Slide-up Terminal Drawer -->
+    <!-- Slide-up Multi-Tab Terminal Drawer -->
     <section id="term-drawer" class="term-drawer" aria-label="Linux Terminal" hidden>
-      <div class="drawer-head">
-        <div class="drawer-title">
-          <span id="ico-term-head" class="ico"></span>
-          <span>Linux Terminal</span>
-          <span id="term-role-note" class="drawer-sub">/home/user</span>
+      <div id="term-resize-handle" class="term-resize-handle" title="Drag to resize terminal"></div>
+      <div class="term-bar">
+        <div class="term-tabs-wrap">
+          <div id="term-tabs" class="term-tabs" role="tablist"></div>
+          <button id="btn-term-new" class="term-add-btn" type="button" title="New bash terminal tab">+</button>
         </div>
-        <div class="drawer-actions">
-          <button id="btn-term-iex" class="btn sm" type="button" title="Launch interactive Elixir shell">Run iex</button>
-          <button id="btn-term-close" class="btn subtle sm" type="button" title="Close terminal">Close</button>
+        <div class="term-bar-actions">
+          <button id="btn-term-iex" class="term-mini-btn" type="button" title="Open a new IEx tab">+ iex</button>
+          <button id="btn-term-close" class="term-mini-btn" type="button" title="Hide terminal panel">Hide</button>
         </div>
       </div>
       <div id="term-mount" class="term-mount"></div>

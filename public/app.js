@@ -196,12 +196,64 @@ let metrics = {
   netRx: 0,
 };
 
-// Terminal drawer state (supports local VM PTY in Host mode AND MessagePort PTY in Peer mode)
-let xterm = null;
-let xtermFit = null;
-let localPty = null;
-let remotePtyPort = null;
+// Multi-tab Terminal drawer state (supports local VM PTY in Host mode AND MessagePort PTY in Peer mode)
+const termTabs = []; // [{ id, title, kind, xterm, fitAddon, paneEl, localPty, remotePtyPort }]
+let activeTermTabId = null;
+let termTabSeq = 0;
 let peerPtyProcs = new Set();
+
+function getXtermTheme(theme) {
+  if (theme === "dark") {
+    return {
+      background: "#111827",
+      foreground: "#e2e8f0",
+      cursor: "#818cf8",
+      cursorAccent: "#111827",
+      selectionBackground: "rgba(129, 140, 248, 0.34)",
+      selectionInactiveBackground: "rgba(129, 140, 248, 0.18)",
+      black: "#1e293b",
+      red: "#f87171",
+      green: "#4ade80",
+      yellow: "#facc15",
+      blue: "#60a5fa",
+      magenta: "#c084fc",
+      cyan: "#22d3ee",
+      white: "#cbd5e1",
+      brightBlack: "#64748b",
+      brightRed: "#fca5a5",
+      brightGreen: "#86efac",
+      brightYellow: "#fde047",
+      brightBlue: "#93c5fd",
+      brightMagenta: "#d8b4fe",
+      brightCyan: "#67e8f9",
+      brightWhite: "#f8fafc",
+    };
+  }
+  return {
+    background: "#ffffff",
+    foreground: "#1e293b",
+    cursor: "#4f46e5",
+    cursorAccent: "#ffffff",
+    selectionBackground: "rgba(79, 70, 229, 0.20)",
+    selectionInactiveBackground: "rgba(79, 70, 229, 0.11)",
+    black: "#0f172a",
+    red: "#dc2626",
+    green: "#15803d",
+    yellow: "#a16207",
+    blue: "#2563eb",
+    magenta: "#7c3aed",
+    cyan: "#0e7490",
+    white: "#64748b",
+    brightBlack: "#475569",
+    brightRed: "#ef4444",
+    brightGreen: "#16a34a",
+    brightYellow: "#ca8a04",
+    brightBlue: "#3b82f6",
+    brightMagenta: "#9333ea",
+    brightCyan: "#0891b2",
+    brightWhite: "#94a3b8",
+  };
+}
 
 // ---------- Helpers ----------
 function escapeHtml(s) {
@@ -292,11 +344,9 @@ function applyTheme(theme) {
   document.documentElement.dataset.theme = currentTheme;
   localStorage.setItem("livemd_theme", currentTheme);
   $("btn-theme").innerHTML = currentTheme === "dark" ? ICONS.sun : ICONS.moon;
-  if (xterm) {
-    xterm.options.theme =
-      currentTheme === "dark"
-        ? { background: "rgba(0,0,0,0)", foreground: "#e2e8f0", cursor: "#818cf8" }
-        : { background: "rgba(0,0,0,0)", foreground: "#0f172a", cursor: "#4f46e5" };
+  const xTheme = getXtermTheme(currentTheme);
+  for (const t of termTabs) {
+    if (t.xterm) t.xterm.options.theme = xTheme;
   }
 }
 
@@ -716,7 +766,7 @@ async function handleIncomingRpcFromPeer(msg, replyPort) {
       return;
     }
     try {
-      const proc = await spawnGuestShell(msg.args?.cols || 80, msg.args?.rows || 18);
+      const proc = await spawnGuestShell(msg.args?.cols || 80, msg.args?.rows || 18, msg.args?.kind || "bash");
       peerPtyProcs.add(proc);
       const dec = new TextDecoder();
       replyPort.onmessage = (ev) => {
@@ -771,8 +821,10 @@ async function handleIncomingRpcFromPeer(msg, replyPort) {
   }
 }
 
-function spawnGuestShell(cols = 80, rows = 18) {
-  return vm.spawn("bash", ["-l"], {
+function spawnGuestShell(cols = 80, rows = 18, kind = "bash") {
+  const cmd = kind === "iex" ? "/opt/livemd/bin/livemd-iex" : "bash";
+  const argv = kind === "iex" ? [] : ["-l"];
+  return vm.spawn(cmd, argv, {
     cols,
     rows,
     detachable: true,
@@ -1519,8 +1571,7 @@ async function suspendSession() {
       try { p.kill(); } catch {}
     }
     peerPtyProcs.clear();
-    try { localPty?.kill?.(); } catch {}
-    localPty = null;
+    closeAllTerminalTabs();
     hostBridge?.destroy?.();
     hostBridge = null;
     vm = null;
@@ -1579,6 +1630,7 @@ async function rebootVm() {
     return;
   }
   stopLiveSharing(true);
+  closeAllTerminalTabs();
   await clearVmSession();
   hostBridge?.destroy?.();
   hostBridge = null;
@@ -1708,6 +1760,7 @@ async function wipePersonalDriveCompletely() {
     return;
   }
   stopLiveSharing(true);
+  closeAllTerminalTabs();
   setTopStatus("busy", "Wiping personal drive...");
   await clearVmSession();
   hostBridge?.destroy?.();
@@ -2154,72 +2207,193 @@ async function uploadFilesIntoCurrentDir(fileList) {
   });
 }
 
-// ---------- Terminal Drawer (Host direct PTY OR Peer MessagePort PTY) ----------
-async function ensureTerminalConnected() {
-  if (!xterm) {
-    xterm = new window.Terminal({
-      fontFamily: '"SF Mono", ui-monospace, Menlo, Consolas, monospace',
-      fontSize: 12.5,
-      cursorBlink: true,
-      allowTransparency: true,
-      theme:
-        currentTheme === "dark"
-          ? { background: "rgba(0,0,0,0)", foreground: "#e2e8f0", cursor: "#818cf8" }
-          : { background: "rgba(0,0,0,0)", foreground: "#0f172a", cursor: "#4f46e5" },
-    });
-    xtermFit = new window.FitAddon.FitAddon();
-    xterm.loadAddon(xtermFit);
-    xterm.open($("term-mount"));
-    xterm.onData((d) => {
-      if (localPty) localPty.write(d);
-      else if (remotePtyPort) remotePtyPort.postMessage({ type: "input", data: d });
-    });
-    window.addEventListener("resize", () => fitTerminal());
-  }
-  fitTerminal();
+// ---------- Multi-Tab Terminal Drawer (Host direct PTY OR Local Peer MessagePort PTY) ----------
+// Strictly disabled in p2p-guest mode (and p2p_host.js exposes zero shell/PTY channels).
+function getActiveTermTab() {
+  return termTabs.find((t) => t.id === activeTermTabId) || null;
+}
 
-  if (localPty || remotePtyPort) return;
-  const cols = xterm.cols || 80;
-  const rows = xterm.rows || 14;
+function renderTerminalTabs() {
+  const bar = $("term-tabs");
+  bar.innerHTML = "";
+  for (const tab of termTabs) {
+    const isAct = tab.id === activeTermTabId;
+    tab.paneEl.classList.toggle("active", isAct);
 
-  if (tabRole === "host") {
-    if (!vm || !vmReady) return;
-    localPty = await spawnGuestShell(cols, rows);
-    const dec = new TextDecoder();
-    localPty.output
-      .pipeTo(
-        new WritableStream({
-          write(chunk) {
-            xterm.write(dec.decode(chunk, { stream: true }));
-          },
-        })
-      )
-      .catch(() => {});
-  } else if (tabRole === "peer" && navigator.serviceWorker?.controller) {
-    const mc = new MessageChannel();
-    remotePtyPort = mc.port1;
-    remotePtyPort.onmessage = (ev) => {
-      const m = ev.data;
-      if (m?.type === "output") xterm.write(m.data);
-      else if (m?.type === "exit" || m?.type === "error") {
-        remotePtyPort = null;
-        if (m.message) xterm.writeln(`\r\n[${m.message}]`);
-      }
-    };
-    remotePtyPort.start();
-    navigator.serviceWorker.controller.postMessage(
-      { type: "livemd-rpc", op: "openPty", args: { cols, rows } },
-      [mc.port2]
-    );
+    const btn = document.createElement("div");
+    btn.className = "term-tab" + (isAct ? " active" : "");
+    btn.role = "tab";
+    btn.setAttribute("aria-selected", String(isAct));
+
+    const lbl = document.createElement("span");
+    lbl.textContent = tab.title;
+    btn.appendChild(lbl);
+
+    const closeBtn = document.createElement("button");
+    closeBtn.className = "term-tab-close";
+    closeBtn.type = "button";
+    closeBtn.title = `Close ${tab.title}`;
+    closeBtn.textContent = "×";
+    closeBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeTerminalTab(tab.id);
+    });
+    btn.appendChild(closeBtn);
+
+    btn.addEventListener("click", () => {
+      activateTerminalTab(tab.id);
+    });
+    bar.appendChild(btn);
   }
 }
 
-function fitTerminal() {
-  if (!xterm || !xtermFit || $("term-drawer").hidden) return;
+function activateTerminalTab(id) {
+  activeTermTabId = id;
+  renderTerminalTabs();
+  requestAnimationFrame(() => {
+    fitActiveTerminal();
+    getActiveTermTab()?.xterm?.focus();
+  });
+}
+
+function closeTerminalTab(id) {
+  const idx = termTabs.findIndex((t) => t.id === id);
+  if (idx === -1) return;
+  const [tab] = termTabs.splice(idx, 1);
+  try { tab.localPty?.kill?.(); } catch {}
   try {
-    xtermFit.fit();
-    if (localPty) localPty.resize(xterm.cols, xterm.rows);
-    else if (remotePtyPort) remotePtyPort.postMessage({ type: "resize", cols: xterm.cols, rows: xterm.rows });
+    tab.remotePtyPort?.postMessage({ type: "close" });
+    tab.remotePtyPort?.close();
+  } catch {}
+  try { tab.xterm?.dispose(); } catch {}
+  tab.paneEl.remove();
+
+  if (termTabs.length === 0) {
+    activeTermTabId = null;
+    renderTerminalTabs();
+    $("term-drawer").hidden = true;
+    $("btn-terminal").classList.remove("active");
+    return;
+  }
+  if (activeTermTabId === id) {
+    const next = termTabs[Math.min(idx, termTabs.length - 1)];
+    activateTerminalTab(next.id);
+  } else {
+    renderTerminalTabs();
+  }
+}
+
+function closeAllTerminalTabs() {
+  while (termTabs.length > 0) {
+    closeTerminalTab(termTabs[0].id);
+  }
+}
+
+async function createTerminalTab(kind = "bash") {
+  if (tabRole === "p2p-guest") return null;
+
+  const id = ++termTabSeq;
+  const countOfKind = termTabs.filter((t) => t.kind === kind).length + 1;
+  const title = kind === "iex" ? `iex ${countOfKind}` : `bash ${countOfKind}`;
+
+  const paneEl = document.createElement("div");
+  paneEl.className = "term-pane";
+  $("term-mount").appendChild(paneEl);
+
+  const term = new window.Terminal({
+    fontFamily: '"SF Mono", ui-monospace, Menlo, Consolas, monospace',
+    fontSize: 12.5,
+    lineHeight: 1.25,
+    cursorBlink: true,
+    allowTransparency: false,
+    theme: getXtermTheme(currentTheme),
+  });
+  const fitAddon = new window.FitAddon.FitAddon();
+  term.loadAddon(fitAddon);
+
+  const tab = {
+    id,
+    title,
+    kind,
+    xterm: term,
+    fitAddon,
+    paneEl,
+    localPty: null,
+    remotePtyPort: null,
+  };
+
+  term.onData((d) => {
+    if (tab.localPty) tab.localPty.write(d);
+    else if (tab.remotePtyPort) tab.remotePtyPort.postMessage({ type: "input", data: d });
+  });
+
+  termTabs.push(tab);
+  activeTermTabId = id;
+  renderTerminalTabs();
+
+  term.open(paneEl);
+  try { fitAddon.fit(); } catch {}
+  const cols = term.cols || 80;
+  const rows = term.rows || 14;
+
+  if (tabRole === "host") {
+    if (!vm || !vmReady) {
+      term.writeln("Waiting for Linux VM to finish booting...");
+      return tab;
+    }
+    try {
+      const pty = await spawnGuestShell(cols, rows, kind);
+      tab.localPty = pty;
+      const dec = new TextDecoder();
+      pty.output
+        .pipeTo(
+          new WritableStream({
+            write(chunk) {
+              term.write(dec.decode(chunk, { stream: true }));
+            },
+          })
+        )
+        .finally(() => {
+          tab.localPty = null;
+        })
+        .catch(() => {});
+    } catch (err) {
+      term.writeln(`Failed to spawn ${kind}: ${err?.message || err}`);
+    }
+  } else if (tabRole === "peer" && navigator.serviceWorker?.controller) {
+    const mc = new MessageChannel();
+    tab.remotePtyPort = mc.port1;
+    tab.remotePtyPort.onmessage = (ev) => {
+      const m = ev.data;
+      if (m?.type === "output") term.write(m.data);
+      else if (m?.type === "exit" || m?.type === "error") {
+        tab.remotePtyPort = null;
+        if (m.message) term.writeln(`\r\n[${m.message}]`);
+      }
+    };
+    tab.remotePtyPort.start();
+    navigator.serviceWorker.controller.postMessage(
+      { type: "livemd-rpc", op: "openPty", args: { cols, rows, kind } },
+      [mc.port2]
+    );
+  }
+
+  requestAnimationFrame(() => {
+    fitActiveTerminal();
+    term.focus();
+  });
+  return tab;
+}
+
+function fitActiveTerminal() {
+  const tab = getActiveTermTab();
+  if (!tab || $("term-drawer").hidden) return;
+  try {
+    tab.fitAddon.fit();
+    if (tab.localPty) tab.localPty.resize(tab.xterm.cols, tab.xterm.rows);
+    else if (tab.remotePtyPort) {
+      tab.remotePtyPort.postMessage({ type: "resize", cols: tab.xterm.cols, rows: tab.xterm.rows });
+    }
   } catch {}
 }
 
@@ -2609,7 +2783,6 @@ function initUI() {
   $("ico-files").innerHTML = ICONS.folder;
   $("ico-files-head").innerHTML = ICONS.folder;
   $("ico-terminal").innerHTML = ICONS.terminal;
-  $("ico-term-head").innerHTML = ICONS.terminal;
   $("ico-settings").innerHTML = ICONS.settings;
   $("ico-settings-head").innerHTML = ICONS.settings;
 
@@ -2770,28 +2943,55 @@ function initUI() {
   $("btn-check-upd").addEventListener("click", () => checkForUpdatesNow(true));
   $("btn-reboot").addEventListener("click", rebootVm);
 
-  // Terminal drawer
+  // Multi-Tab Terminal drawer + drag-to-resize handle
+  window.addEventListener("resize", () => fitActiveTerminal());
   const toggleTerminal = async () => {
+    if (tabRole === "p2p-guest") return;
     const opening = $("term-drawer").hidden;
     $("term-drawer").hidden = !opening;
     $("btn-terminal").classList.toggle("active", opening);
     if (opening) {
-      await ensureTerminalConnected();
-      requestAnimationFrame(() => {
-        fitTerminal();
-        xterm?.focus();
-      });
+      if (termTabs.length === 0) {
+        await createTerminalTab("bash");
+      } else {
+        requestAnimationFrame(() => {
+          fitActiveTerminal();
+          getActiveTermTab()?.xterm?.focus();
+        });
+      }
     }
   };
   $("btn-terminal").addEventListener("click", toggleTerminal);
+  $("btn-term-new").addEventListener("click", () => createTerminalTab("bash"));
+  $("btn-term-iex").addEventListener("click", () => createTerminalTab("iex"));
   $("btn-term-close").addEventListener("click", () => {
     $("term-drawer").hidden = true;
     $("btn-terminal").classList.remove("active");
   });
-  $("btn-term-iex").addEventListener("click", () => {
-    if (localPty) localPty.write("livemd-iex\n");
-    else if (remotePtyPort) remotePtyPort.postMessage({ type: "input", data: "livemd-iex\n" });
-    xterm?.focus();
+
+  const resizeHandle = $("term-resize-handle");
+  resizeHandle.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    const drawer = $("term-drawer");
+    const startY = e.clientY;
+    const startH = drawer.getBoundingClientRect().height;
+    resizeHandle.classList.add("dragging");
+    $("iframe-host").style.pointerEvents = "none";
+    const onMove = (mv) => {
+      const maxH = Math.floor(window.innerHeight * 0.75);
+      const nextH = Math.max(150, Math.min(maxH, Math.round(startH + (startY - mv.clientY))));
+      drawer.style.height = `${nextH}px`;
+      fitActiveTerminal();
+    };
+    const onUp = () => {
+      resizeHandle.classList.remove("dragging");
+      $("iframe-host").style.pointerEvents = "";
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      fitActiveTerminal();
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
   });
 
   // Open .livemd Modal
