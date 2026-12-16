@@ -9,9 +9,11 @@ Live site: [https://livemd.page](https://livemd.page)
 ## Highlights
 
 - **Zero install, zero server compute**: runs real aarch64 Linux, OTP 29.2, Elixir 1.20.5, Livebook v0.19.12, Kino 0.19.1, and Pythonx v0.4.12 (Python 3.13.5) locally in your browser tab.
+- **Instant Preboot Fast-Restore**: restores an 8-vCPU pre-warmed Livebook VM snapshot (Zstd compressed and cached in browser Cache API) in ~100 ms, then mounts your local OPFS drives automatically.
+- **P2P WebRTC Live Collaboration**: click **Share** to invite collaborators directly into your browser Livebook (`?join=<room>#key=<secret>`). All notebook HTTP and WebSocket traffic stays DTLS-encrypted peer-to-peer over WebRTC DataChannels, the invite key stays strictly in the URL `#fragment`, and guests join with zero local VM or disk usage.
 - **Native NIFs and Pythonx**: unlike stripped-down WASM BEAM interpreters, `livemd.page` runs full Linux userland, supporting `Mix.install` with precompiled aarch64-linux-gnu NIFs and native Python cells via Pythonx.
 - **Single-VM Multi-Tab Sharing**: open multiple `.livemd` notebooks across browser tabs without spawning duplicate VMs. One tab automatically holds the shared Linux VM and OPFS disks via Web Locks, while all other tabs transparently share the same Livebook server, `/home/user` personal drive, and caches through the Service Worker. If the host tab closes, a peer tab automatically takes over.
-- **Persistent Local Storage**: 4 GiB sparse OPFS system/cache partition (`/data`, keeping Mix, Hex, and Pythonx caches across reloads) plus an 8 GiB sparse OPFS personal drive (`/home/user`) with a slide-over Files manager.
+- **Persistent Expandable Storage & Encrypted Backups**: 4 GiB sparse OPFS system/cache partition (`/data`, keeping Mix, Hex, and Pythonx caches across reloads) plus an expandable 8/16/32 GiB sparse OPFS personal drive (`/home/user`, including `.livebook` Hubs and Secrets) with plain `.tar.gz` or AES-256-GCM encrypted backup export/import and one-click wipe.
 - **Open Any `.livemd` by URL**: pass `?url=<github-or-raw-url>` to load and open any public `.livemd` notebook straight into Livebook.
 
 ## Open Any Notebook via URL
@@ -32,8 +34,11 @@ Both `github.com/.../blob/...`, `raw.githubusercontent.com/...`, and `gist.githu
 
 - `?url=<notebook-url>`: fetch and open a `.livemd` file directly in Livebook.
 - `?path=/home/user/...`: open an existing notebook stored on your local OPFS drive.
+- `?join=<roomId>#key=<secret>`: join a remote host's browser Livebook over P2P WebRTC (zero local VM).
 - `?images=<base-url>`: override the EROFS runtime image base URL.
 - `?wisp=<wss-url>`: override the Wisp WebSocket proxy, or `?wisp=0` to boot offline.
+- `?collab=<wss-url>`: override the WebRTC signaling server URL.
+- `?preboot=0`: bypass the public preboot snapshot and perform a cold Linux boot.
 - `?cpus=<1..16>`: override guest vCPU count.
 
 ## Local Development
