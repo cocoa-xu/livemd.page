@@ -271,7 +271,7 @@ async function guestHttpRequestOnce(vm, port, req, cookieJar, hostHeader = "127.
 export async function guestHttpRequest(vm, port, req, cookieJar, hostHeader = "127.0.0.1:8080") {
   const method = (req.method || "GET").toUpperCase();
   const idempotent = method === "GET" || method === "HEAD";
-  const maxAttempts = idempotent ? 3 : 1;
+  const maxAttempts = idempotent ? 4 : 1;
   let lastErr;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
@@ -281,11 +281,13 @@ export async function guestHttpRequest(vm, port, req, cookieJar, hostHeader = "1
       const msg = String(err?.message || err);
       const retryable =
         msg.includes("Guest closed connection before HTTP response headers") ||
+        msg.includes("ECONNREFUSED") ||
+        msg.includes("Connection refused") ||
         msg.includes("Unexpected EOF") ||
         msg.includes("reset") ||
         msg.includes("closed");
       if (!idempotent || !retryable || attempt + 1 >= maxAttempts) throw err;
-      await new Promise((r) => setTimeout(r, 120 * (attempt + 1)));
+      await new Promise((r) => setTimeout(r, 200 * (attempt + 1)));
     }
   }
   throw lastErr;

@@ -884,7 +884,7 @@ function mountLivebookRoute(route = "/") {
   livebookIframe.src = targetUrl;
 }
 
-async function openInitialNotebookOrHome() {
+async function openInitialNotebookOrHome({ resumedPersonalSnapshot = false } = {}) {
   if (RUNTIME_CONFIG.initialNotebookUrl) {
     setBootHeadline("Fetching notebook from URL...");
     logBoot(`Importing ${RUNTIME_CONFIG.initialNotebookUrl}`);
@@ -908,12 +908,20 @@ async function openInitialNotebookOrHome() {
   const savedUi = loadUiState();
   const rawSavedRoute = String(savedUi?.lastRoute || "");
   const isPoisonedP2pRoute = /(?:^|[?&])__p2p=/.test(rawSavedRoute);
-  const cleanSavedRoute = isPoisonedP2pRoute ? "" : stripInternalRouteParams(rawSavedRoute);
+  let cleanSavedRoute = isPoisonedP2pRoute ? "" : stripInternalRouteParams(rawSavedRoute);
   if (isPoisonedP2pRoute) {
+    saveUiState({ lastRoute: "/" });
+  }
+  // Ephemeral /sessions/<id> URLs only belong to the previous BEAM process; on a fresh
+  // or preboot-restarted VM, fall back to Livebook Home instead of hitting a dead session ID.
+  if (!resumedPersonalSnapshot && /^\/(?:apps\/[^/]+\/)?sessions\//.test(cleanSavedRoute)) {
+    cleanSavedRoute = "/";
     saveUiState({ lastRoute: "/" });
   }
   if (tabRole === "host" && cleanSavedRoute && cleanSavedRoute !== "/") {
     mountLivebookRoute(cleanSavedRoute);
+  } else if (tabRole === "host" && cleanSavedRoute === "/") {
+    mountLivebookRoute("/");
   } else {
     mountLivebookRoute(`/open?path=${encodeURIComponent(WELCOME_PATH)}`);
   }
@@ -976,6 +984,23 @@ function buildKernelOptions({ manifest, cpus, restoreSnap = null }) {
   };
 }
 
+const LIVEBOOK_STOP_CMD =
+  'if [ -f /tmp/livebook-sup.pid ]; then\n' +
+  '  kill "$(cat /tmp/livebook-sup.pid)" 2>/dev/null || true\n' +
+  '  rm -f /tmp/livebook-sup.pid\n' +
+  'fi\n' +
+  'pkill -x beam.smp 2>/dev/null || true\n' +
+  'i=0\n' +
+  'while pgrep -x beam.smp >/dev/null 2>&1; do\n' +
+  '  i=$((i + 1))\n' +
+  '  if [ "$i" -ge 30 ]; then\n' +
+  '    pkill -9 -x beam.smp 2>/dev/null || true\n' +
+  '    sleep 0.1\n' +
+  '    break\n' +
+  '  fi\n' +
+  '  sleep 0.1\n' +
+  'done\n';
+
 const LIVEBOOK_START_CMD =
   'export HOME="/data/livebook_home"\n' +
   'export MIX_HOME="/data/mix"\n' +
@@ -993,7 +1018,7 @@ const LIVEBOOK_START_CMD =
   'export LIVEBOOK_SHUTDOWN_ENABLED="false"\n' +
   'export LIVEBOOK_DEFAULT_RUNTIME="standalone"\n' +
   'export LIVEBOOK_UPDATE_INSTRUCTIONS_URL="https://livemd.page"\n' +
-  'setsid /opt/livemd/bin/livemd-server </dev/null >/tmp/livebook.log 2>&1 &\n';
+  'setsid sh -c \'echo $$ > /tmp/livebook-sup.pid; while true; do /opt/livemd/bin/livemd-server; sleep 1; done\' </dev/null >/tmp/livebook.log 2>&1 &\n';
 
 function canUsePublicPreboot(manifest) {
   if (RUNTIME_CONFIG.noPreboot) return false;
@@ -1109,13 +1134,14 @@ async function tryPublicPrebootRestore(manifest) {
     }
 
     if (hasSavedLivebookData) {
-      // Returning user has Hubs/Secrets in /home/user/.livebook/storage.ets: reload Livebook so ETS loads them
-      logBoot("Detected saved Livebook Hubs/Secrets on /home/user, reloading Livebook state...");
-      await vm.exec(
-        "sh",
-        ["-c", "pkill -f beam.smp 2>/dev/null || true; sleep 0.2;\n" + LIVEBOOK_START_CMD],
-        { user: "root" }
-      );
+      // Returning user has Hubs/Secrets in /home/user/.livebook/storage.ets: stop the preboot
+      // BEAM cleanly (never pkill -f, which would kill sh -c itself!) and start a fresh server.
+      setBootHeadline("Loading saved Livebook workspace...");
+      logBoot("Detected saved Livebook data on /home/user, reloading Livebook cleanly...");
+      const restartRes = await vm.exec("sh", ["-c", LIVEBOOK_STOP_CMD + LIVEBOOK_START_CMD], { user: "root" });
+      if ((restartRes.exitCode ?? restartRes.code) !== 0) {
+        throw new Error(`Livebook reload failed: ${restartRes.stderr || restartRes.stdout}`);
+      }
     }
 
     hostBridge = createLivebookHostBridge({
@@ -1233,7 +1259,7 @@ async function startAsHost({ fresh = false } = {}) {
 
         setTopStatus("ready", `Host, ${metrics.cpus} vCPUs`);
         broadcastHostState();
-        await openInitialNotebookOrHome();
+        await openInitialNotebookOrHome({ resumedPersonalSnapshot: true });
         showToast("Session resumed", `Restored snapshot from ${formatRelativeAge(saved.meta.savedAt)}.`);
         startMaintenanceTimers();
         return;
