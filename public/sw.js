@@ -1,28 +1,33 @@
 // ============================================================================
 // livemd.page Multi-Tab & P2P WebRTC Shared Service Worker
 //
-// Routing:
+// Routing guarantees (Chrome, Safari/WebKit, Firefox):
 //   - Local Single-VM Multi-Tab:
 //       ONE elected Host Tab registers via `livebook-bridge-register`.
-//       All local tabs route /livebook/* HTTP, livebook-ws-open, and livemd-rpc
-//       zero-hop to that Host Tab.
+//       All normal /livebook/* traffic routes zero-hop to that Host Tab.
 //   - Remote P2P Guest Tabs (`?join=<room>#key=<secret>`):
-//       Each Guest Tab registers via `livebook-p2p-register`. Its child
-//       Livebook iframe (and nested Kino iframes) are tracked via
-//       `p2pFrameToTab` so a user can join remote P2P Livebooks in one tab
-//       WITHOUT disturbing their own local VM running in other tabs!
+//       Each Guest Tab gets a unique `p2pSid` and loads its iframe with
+//       `?__p2p=<p2pSid>`. sw.js identifies P2P requests via:
+//         1. URL `?__p2p=<sid>` (stripped before forwarding to Livebook!)
+//         2. `p2pFrameToTab` (by `event.clientId` / `event.resultingClientId`)
+//         3. `Referer` URL `?__p2p=<sid>` (Safari-safe fallback on subresources)
+//       sw.js preserves `__p2p=<sid>` across 302 Location redirects and passes
+//       `data-p2p-sid="<sid>"` into ws_shim.js so WebSockets NEVER leak to a
+//       local VM tab and NEVER fail with "runtime is not running yet" on Safari.
 // ============================================================================
 
 const BASE_PATH = "/livebook";
 const SHIM_PATH = `${BASE_PATH}/__bridge__/ws_shim.js`;
+const P2P_PARAM = "__p2p";
 
 let hostClientId = null;
 let bridgeTransport = "websocket"; // "websocket" | "longpoll"
 let shimSourceUrl = "/bridge/ws_shim.js";
 
-// Per-tab P2P guest routing: allows local VM tabs and P2P guest tabs to coexist
-const p2pHostTabs = new Map(); // guestTabClientId -> { transport }
-const p2pFrameToTab = new Map(); // childIframeClientId -> guestTabClientId
+// Per-session P2P guest routing tables
+const p2pSidToTab = new Map(); // p2pSid -> { clientId, transport }
+const p2pTabToSid = new Map(); // guestTabClientId -> p2pSid
+const p2pFrameToSid = new Map(); // childIframeClientId -> p2pSid
 
 self.addEventListener("install", (event) => {
   event.waitUntil(self.skipWaiting());
@@ -32,45 +37,152 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(self.clients.claim());
 });
 
-async function getHostClient() {
+async function discoverBridgeClients() {
+  const all = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  const appWindows = all.filter((c) => {
+    try {
+      return !new URL(c.url).pathname.startsWith(BASE_PATH);
+    } catch {
+      return false;
+    }
+  });
+  await Promise.all(
+    appWindows.map(
+      (win) =>
+        new Promise((resolve) => {
+          const mc = new MessageChannel();
+          const timer = setTimeout(() => {
+            try { mc.port1.close(); } catch {}
+            resolve();
+          }, 1200);
+          mc.port1.onmessage = (ev) => {
+            clearTimeout(timer);
+            try { mc.port1.close(); } catch {}
+            const resp = ev.data;
+            if (resp?.role === "host") {
+              hostClientId = win.id;
+              if (resp.transport) bridgeTransport = resp.transport;
+            } else if (resp?.role === "p2p-guest" && resp.p2pSid) {
+              const sid = String(resp.p2pSid).trim();
+              p2pTabToSid.set(win.id, sid);
+              p2pSidToTab.set(sid, { clientId: win.id, transport: resp.transport || "websocket" });
+            }
+            resolve();
+          };
+          try {
+            win.postMessage({ type: "livebook-bridge-probe" }, [mc.port2]);
+          } catch {
+            clearTimeout(timer);
+            try { mc.port1.close(); } catch {}
+            resolve();
+          }
+        })
+    )
+  );
+}
+
+async function getHostClient(allowDiscover = true) {
   if (hostClientId) {
     const c = await self.clients.get(hostClientId);
     if (c) return c;
     hostClientId = null;
   }
+  if (allowDiscover) {
+    await discoverBridgeClients();
+    if (hostClientId) {
+      const c = await self.clients.get(hostClientId);
+      if (c) return c;
+      hostClientId = null;
+    }
+  }
   return null;
 }
 
-async function resolveBridgeClient(sourceClientId, resultingClientId = "") {
-  let p2pTabId = null;
-  if (sourceClientId) {
-    if (p2pHostTabs.has(sourceClientId)) {
-      p2pTabId = sourceClientId;
-    } else if (p2pFrameToTab.has(sourceClientId)) {
-      p2pTabId = p2pFrameToTab.get(sourceClientId);
-    }
+function extractP2pSidFromUrl(rawUrl) {
+  if (!rawUrl) return "";
+  try {
+    const u = new URL(rawUrl, self.location.origin);
+    return (u.searchParams.get(P2P_PARAM) || "").trim();
+  } catch {
+    return "";
   }
-  if (!p2pTabId && resultingClientId && p2pFrameToTab.has(resultingClientId)) {
-    p2pTabId = p2pFrameToTab.get(resultingClientId);
-  }
+}
 
-  if (p2pTabId) {
-    const c = await self.clients.get(p2pTabId);
-    if (c) {
-      if (resultingClientId && resultingClientId !== p2pTabId) {
-        p2pFrameToTab.set(resultingClientId, p2pTabId);
+function appendP2pParam(pathOrUrl, sid) {
+  if (!sid) return pathOrUrl;
+  try {
+    const u = new URL(pathOrUrl, self.location.origin);
+    if (!u.searchParams.has(P2P_PARAM)) {
+      u.searchParams.set(P2P_PARAM, sid);
+    }
+    return u.pathname + u.search + u.hash;
+  } catch {
+    const sep = pathOrUrl.includes("?") ? "&" : "?";
+    return `${pathOrUrl}${sep}${P2P_PARAM}=${encodeURIComponent(sid)}`;
+  }
+}
+
+function unregisterP2pClient(clientId) {
+  const sid = p2pTabToSid.get(clientId);
+  if (!sid) return;
+  p2pTabToSid.delete(clientId);
+  p2pSidToTab.delete(sid);
+  for (const [fid, fsid] of p2pFrameToSid.entries()) {
+    if (fsid === sid) p2pFrameToSid.delete(fid);
+  }
+}
+
+async function resolveP2pBySid(sid, resultingClientId = "", allowDiscover = true) {
+  let entry = p2pSidToTab.get(sid);
+  if (!entry && allowDiscover) {
+    await discoverBridgeClients();
+    entry = p2pSidToTab.get(sid);
+  }
+  if (entry) {
+    const client = await self.clients.get(entry.clientId);
+    if (client) {
+      if (resultingClientId && resultingClientId !== entry.clientId) {
+        p2pFrameToSid.set(resultingClientId, sid);
       }
-      const meta = p2pHostTabs.get(p2pTabId);
-      return { client: c, transport: meta?.transport || "websocket", isP2p: true };
+      return { client, transport: entry.transport || "websocket", isP2p: true, p2pSid: sid };
     }
-    p2pHostTabs.delete(p2pTabId);
-    for (const [fid, tid] of p2pFrameToTab.entries()) {
-      if (tid === p2pTabId) p2pFrameToTab.delete(fid);
-    }
+    unregisterP2pClient(entry.clientId);
+  }
+  // P2P request whose host tab is gone MUST NEVER fall back to a local VM!
+  return { client: null, transport: "websocket", isP2p: true, p2pSid: sid };
+}
+
+async function resolveBridgeTarget({ explicitSid = "", referrer = "", sourceClientId = "", resultingClientId = "" }) {
+  // 1. Explicit ?__p2p=<sid> (from iframe URL or ws_shim.js)
+  if (explicitSid) {
+    return resolveP2pBySid(explicitSid, resultingClientId);
   }
 
+  // 2. Known P2P top tab or tracked child iframe (including nested Kino iframes)
+  let sid = "";
+  if (sourceClientId) {
+    if (p2pTabToSid.has(sourceClientId)) sid = p2pTabToSid.get(sourceClientId);
+    else if (p2pFrameToSid.has(sourceClientId)) sid = p2pFrameToSid.get(sourceClientId);
+  }
+  if (!sid && resultingClientId && p2pFrameToSid.has(resultingClientId)) {
+    sid = p2pFrameToSid.get(resultingClientId);
+  }
+
+  // 3. Safari/WebKit fallback: inspect Referer URL for ?__p2p=<sid>
+  if (!sid && referrer) {
+    sid = extractP2pSidFromUrl(referrer);
+  }
+
+  if (sid) {
+    if (sourceClientId && !p2pTabToSid.has(sourceClientId)) {
+      p2pFrameToSid.set(sourceClientId, sid);
+    }
+    return resolveP2pBySid(sid, resultingClientId);
+  }
+
+  // 4. Normal local VM Host Tab
   const host = await getHostClient();
-  return { client: host, transport: bridgeTransport, isP2p: false };
+  return { client: host, transport: bridgeTransport, isP2p: false, p2pSid: "" };
 }
 
 self.addEventListener("message", (event) => {
@@ -94,26 +206,25 @@ self.addEventListener("message", (event) => {
     return;
   }
 
-  if (msg.type === "livebook-p2p-register") {
+  if (msg.type === "livebook-p2p-register" || msg.type === "livebook-p2p-ping") {
     const id = event.source && event.source.id;
-    if (id) {
-      p2pHostTabs.set(id, { transport: msg.transport || "websocket" });
+    const sid = String(msg.p2pSid || "").trim();
+    if (id && sid) {
+      const prevSid = p2pTabToSid.get(id);
+      if (prevSid && prevSid !== sid) p2pSidToTab.delete(prevSid);
+      p2pTabToSid.set(id, sid);
+      p2pSidToTab.set(sid, { clientId: id, transport: msg.transport || "websocket" });
       if (msg.shimSourceUrl) shimSourceUrl = msg.shimSourceUrl;
     }
     if (event.ports && event.ports[0]) {
-      event.ports[0].postMessage({ ok: Boolean(id), clientId: id || null });
+      event.ports[0].postMessage({ ok: Boolean(id && sid), clientId: id || null, p2pSid: sid });
     }
     return;
   }
 
   if (msg.type === "livebook-p2p-unregister") {
     const id = event.source && event.source.id;
-    if (id) {
-      p2pHostTabs.delete(id);
-      for (const [fid, tid] of p2pFrameToTab.entries()) {
-        if (tid === id) p2pFrameToTab.delete(fid);
-      }
-    }
+    if (id) unregisterP2pClient(id);
     return;
   }
 
@@ -133,19 +244,21 @@ self.addEventListener("message", (event) => {
     return;
   }
 
-  // Zero-hop WebSocket tunnel: route to P2P guest tab if caller is a P2P iframe, else local VM Host Tab
+  // Zero-hop WebSocket tunnel: explicit p2pSid wins first, then clientId tracking, then local VM Host
   if (msg.type === "livebook-ws-open") {
     const wsPort = event.ports && event.ports[0];
     if (!wsPort) return;
     const srcId = event.source && event.source.id ? event.source.id : "";
+    const explicitSid = String(msg.p2pSid || "").trim();
     event.waitUntil(
-      resolveBridgeClient(srcId).then(({ client }) => {
+      resolveBridgeTarget({ explicitSid, sourceClientId: srcId }).then(({ client, isP2p }) => {
         if (client) {
           client.postMessage(msg, [wsPort]);
         } else {
+          const reason = isP2p ? "P2P host disconnected" : "No active Livebook host tab";
           try {
-            wsPort.postMessage({ type: "error", message: "No active Livebook host tab" });
-            wsPort.postMessage({ type: "close", code: 1006, reason: "No host", wasClean: false });
+            wsPort.postMessage({ type: "error", message: reason });
+            wsPort.postMessage({ type: "close", code: 1006, reason, wasClean: false });
             wsPort.close();
           } catch {}
         }
@@ -189,11 +302,12 @@ async function maybeGunzip(bytes, contentEncoding) {
   return { bytes: out, gunzipped: true };
 }
 
-function injectShimIntoHtml(htmlBytes, transport) {
+function injectShimIntoHtml(htmlBytes, transport, p2pSid = "") {
   const dec = new TextDecoder();
   const enc = new TextEncoder();
   let html = dec.decode(htmlBytes);
-  const tag = `<script src="${SHIM_PATH}" data-base-path="${BASE_PATH}" data-transport="${transport}"></script>`;
+  const sidAttr = p2pSid ? ` data-p2p-sid="${p2pSid.replace(/[^a-zA-Z0-9_-]/g, "")}"` : "";
+  const tag = `<script src="${SHIM_PATH}" data-base-path="${BASE_PATH}" data-transport="${transport}"${sidAttr}></script>`;
   if (/<head[^>]*>/i.test(html)) {
     html = html.replace(/<head[^>]*>/i, (m) => `${m}\n    ${tag}`);
   } else {
@@ -228,10 +342,39 @@ async function handleLivebookFetch(event, request, url) {
     });
   }
 
-  const { client, transport } = await resolveBridgeClient(event.clientId || "", event.resultingClientId || "");
+  const explicitSid = (url.searchParams.get(P2P_PARAM) || "").trim();
+  let { client, transport, isP2p, p2pSid } = await resolveBridgeTarget({
+    explicitSid,
+    referrer: request.referrer || "",
+    sourceClientId: event.clientId || "",
+    resultingClientId: event.resultingClientId || "",
+  });
+
+  // Sandboxed Kino iframes (/livebook/iframe/v6.html) have opaque origin and may omit Referer.
+  // v6.html is a static checksum-verified HTML shell identical across all Livebook instances,
+  // so fall back to any active P2P guest bridge if no local VM host is running.
+  const rawStripped = url.pathname.slice(BASE_PATH.length) || "/";
+  if (!client && !explicitSid && rawStripped.startsWith("/iframe/")) {
+    await discoverBridgeClients();
+    client = await getHostClient(false);
+    if (!client) {
+      for (const entry of p2pSidToTab.values()) {
+        const c = await self.clients.get(entry.clientId);
+        if (c) {
+          client = c;
+          isP2p = true;
+          break;
+        }
+      }
+    }
+  }
+
   if (!client) {
+    const msg = isP2p
+      ? "<h2>P2P collaboration session disconnected</h2><p>The host browser closed sharing or the connection dropped. Ask the host for a fresh invite link.</p>"
+      : '<h2>Livebook runtime is not running yet</h2><p>Open <a href="/">livemd.page</a> first to start the shared browser Linux VM.</p>';
     return new Response(
-      `<!doctype html><meta charset="utf-8"><title>livemd.page</title><body style="font-family:system-ui,sans-serif;padding:40px;text-align:center;"><h2>Livebook runtime is not running yet</h2><p>Open <a href="/">livemd.page</a> first to start the shared browser Linux VM.</p></body>`,
+      `<!doctype html><meta charset="utf-8"><title>livemd.page</title><body style="font-family:system-ui,sans-serif;padding:40px;text-align:center;">${msg}</body>`,
       {
         status: 503,
         headers: {
@@ -243,7 +386,12 @@ async function handleLivebookFetch(event, request, url) {
     );
   }
 
-  const strippedPath = url.pathname.slice(BASE_PATH.length) || "/";
+  // Strip our internal __p2p routing param before forwarding the HTTP request to Livebook
+  const forwardParams = new URLSearchParams(url.search);
+  forwardParams.delete(P2P_PARAM);
+  const forwardSearch = forwardParams.toString();
+  const strippedPath = (url.pathname.slice(BASE_PATH.length) || "/") + (forwardSearch ? `?${forwardSearch}` : "");
+
   const reqHeaders = [];
   for (const [k, v] of request.headers.entries()) {
     reqHeaders.push([k, v]);
@@ -274,7 +422,7 @@ async function handleLivebookFetch(event, request, url) {
       {
         type: "livebook-http-request",
         method: request.method,
-        path: strippedPath + url.search,
+        path: strippedPath,
         headers: reqHeaders,
         body: bodyBuf,
       },
@@ -309,8 +457,10 @@ async function handleLivebookFetch(event, request, url) {
     }
     if (lk === "content-type") contentType = v;
     if (lk === "content-encoding") contentEncoding = v;
-    if (lk === "location" && v.startsWith("/") && !v.startsWith(BASE_PATH + "/") && v !== BASE_PATH) {
-      outHeaders.append(k, BASE_PATH + v);
+    if (lk === "location" && v.startsWith("/")) {
+      let loc = !v.startsWith(BASE_PATH + "/") && v !== BASE_PATH ? BASE_PATH + v : v;
+      if (isP2p && p2pSid) loc = appendP2pParam(loc, p2pSid);
+      outHeaders.append(k, loc);
       continue;
     }
     outHeaders.append(k, v);
@@ -338,7 +488,7 @@ async function handleLivebookFetch(event, request, url) {
     status < 300 &&
     contentType.toLowerCase().includes("text/html")
   ) {
-    bodyBytes = injectShimIntoHtml(bodyBytes, transport);
+    bodyBytes = injectShimIntoHtml(bodyBytes, transport, isP2p ? p2pSid : "");
     outHeaders.set("Content-Length", String(bodyBytes.byteLength));
   }
 

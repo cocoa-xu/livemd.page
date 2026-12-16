@@ -149,6 +149,7 @@ let hostBridge = null;
 let p2pHost = null;
 let p2pGuest = null;
 let p2pHostState = null;
+let activeP2pSid = "";
 let vmSuspended = false;
 let suspendInProgress = false;
 
@@ -167,6 +168,7 @@ let browserStorageSummary = "Checking browser storage...";
 
 let activeManifest = buildFallbackManifest(RUNTIME_CONFIG);
 let runningAppVersion = RUNTIME_CONFIG.imageVersion;
+let appVersionLoaded = false;
 let dismissedUpdateKey = null;
 let lastUpdateCheckAt = 0;
 let periodicSaveTimer = null;
@@ -796,7 +798,11 @@ function mountLivebookRoute(route = "/") {
   const host = $("iframe-host");
   const boot = $("boot-screen");
   const norm = route.startsWith("/") ? route : `/${route}`;
-  const targetUrl = `/livebook${norm}`;
+  let targetUrl = `/livebook${norm}`;
+  if (tabRole === "p2p-guest" && activeP2pSid) {
+    const sep = targetUrl.includes("?") ? "&" : "?";
+    targetUrl += `${sep}__p2p=${encodeURIComponent(activeP2pSid)}`;
+  }
 
   boot.style.display = "none";
   host.style.display = "block";
@@ -1096,7 +1102,10 @@ async function startAsHost({ fresh = false } = {}) {
   updateRoleLabels();
 
   const [support, appVer] = await Promise.all([checkSupport(), fetchAppVersion()]);
-  if (appVer?.appVersion) runningAppVersion = appVer.appVersion;
+  if (appVer?.appVersion) {
+    runningAppVersion = appVer.appVersion;
+    appVersionLoaded = true;
+  }
   if (!support.ok) {
     setTopStatus("error", "Unsupported browser");
     setBootHeadline("This browser does not support WebAssembly JSPI.");
@@ -1330,6 +1339,12 @@ function broadcastHostState() {
 
 async function startAsPeer() {
   tabRole = "peer";
+  fetchAppVersion().then((v) => {
+    if (v?.appVersion) {
+      runningAppVersion = v.appVersion;
+      appVersionLoaded = true;
+    }
+  });
   setTopStatus("busy", "Connecting to Host tab...");
   setBootHeadline("Connecting to the shared Livebook VM in your active tab...");
   logBoot("Another livemd.page tab already owns the Linux VM and OPFS drive.");
@@ -1591,17 +1606,29 @@ function manifestChanged(latest, current) {
 }
 
 async function checkForUpdatesNow(manual = false) {
+  if (tabRole === "p2p-guest" && !manual) return;
+  if (!manual && !appVersionLoaded) return;
   const now = Date.now();
   if (!manual && now - lastUpdateCheckAt < 120_000) return;
   lastUpdateCheckAt = now;
 
   const [latestManifest, latestApp] = await Promise.all([
-    fetchImageManifest(RUNTIME_CONFIG.manifestUrl),
+    tabRole === "host" ? fetchImageManifest(RUNTIME_CONFIG.manifestUrl) : Promise.resolve(null),
     fetchAppVersion(),
   ]);
 
-  const imgChanged = Boolean(latestManifest && !activeManifest?.fallback && manifestChanged(latestManifest, activeManifest));
-  const appChanged = Boolean(latestApp?.appVersion && runningAppVersion && latestApp.appVersion !== runningAppVersion);
+  const imgChanged = Boolean(
+    tabRole === "host" &&
+      latestManifest &&
+      !activeManifest?.fallback &&
+      manifestChanged(latestManifest, activeManifest)
+  );
+  const appChanged = Boolean(
+    appVersionLoaded &&
+      latestApp?.appVersion &&
+      runningAppVersion &&
+      latestApp.appVersion !== runningAppVersion
+  );
 
   if (imgChanged || appChanged) {
     const ver = (imgChanged ? latestManifest.version : latestApp.appVersion) || "new";
@@ -1668,7 +1695,7 @@ document.addEventListener("visibilitychange", () => {
       vm.exec("sync", [], { user: "root" }).catch(() => {});
     }
   } else if (document.visibilityState === "visible") {
-    checkForUpdatesNow(false);
+    if (tabRole === "host") checkForUpdatesNow(false);
   }
 });
 
@@ -2402,7 +2429,8 @@ function startAsP2pGuest() {
         setBootHeadline(msg);
         logBoot(msg);
       },
-      onApproved: ({ hostName, route }) => {
+      onApproved: ({ hostName, route, p2pSid }) => {
+        activeP2pSid = p2pSid || "";
         livebookReady = true;
         setTopStatus("ready", `P2P, ${hostName}`);
         mountLivebookRoute(route || "/");
@@ -2412,6 +2440,7 @@ function startAsP2pGuest() {
         });
       },
       onDisconnected: (reason) => {
+        activeP2pSid = "";
         livebookReady = false;
         p2pGuest = null;
         setTopStatus("error", "Disconnected");

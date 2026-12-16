@@ -11,6 +11,40 @@
   const scriptEl = document.currentScript;
   const BASE_PATH = (scriptEl && scriptEl.dataset.basePath) || "/livebook";
   const TRANSPORT = (scriptEl && scriptEl.dataset.transport) || "websocket";
+  const P2P_SID = (scriptEl && scriptEl.dataset.p2pSid) || "";
+
+  // Preserve __p2p routing parameter across LiveView history pushState/replaceState
+  // and in-iframe fetch requests so Safari/WebKit never loses P2P session routing.
+  if (P2P_SID) {
+    const withP2p = (rawUrl) => {
+      if (!rawUrl) return rawUrl;
+      try {
+        const u = new URL(String(rawUrl), window.location.href);
+        if (u.origin !== window.location.origin) return rawUrl;
+        if (!u.pathname.startsWith(BASE_PATH + "/") && u.pathname !== BASE_PATH) return rawUrl;
+        if (!u.searchParams.has("__p2p")) u.searchParams.set("__p2p", P2P_SID);
+        return u.pathname + u.search + u.hash;
+      } catch {
+        return rawUrl;
+      }
+    };
+
+    const origPush = history.pushState.bind(history);
+    const origReplace = history.replaceState.bind(history);
+    history.pushState = (state, unused, url) => origPush(state, unused, url != null ? withP2p(url) : url);
+    history.replaceState = (state, unused, url) => origReplace(state, unused, url != null ? withP2p(url) : url);
+
+    const origFetch = window.fetch.bind(window);
+    window.fetch = (input, init) => {
+      if (typeof input === "string") return origFetch(withP2p(input), init);
+      if (input instanceof URL) return origFetch(withP2p(input.href), init);
+      if (input instanceof Request) {
+        const nextUrl = withP2p(input.url);
+        if (nextUrl !== input.url) return origFetch(new Request(nextUrl, input), init);
+      }
+      return origFetch(input, init);
+    };
+  }
 
   if (TRANSPORT === "longpoll") {
     try {
@@ -92,11 +126,14 @@
         path: guestPath,
         protocols: protoList,
         origin: window.location.origin,
+        ...(P2P_SID ? { p2pSid: P2P_SID } : {}),
       };
 
-      // Route via Service Worker so ANY tab (Host, Shared Peer, or middle-clicked tab)
-      // establishes a direct zero-hop MessageChannel pipe to the single VM Host Tab.
-      if (navigator.serviceWorker && navigator.serviceWorker.controller) {
+      // Route via parent window directly for P2P iframes (zero-hop even if SW sleeps in Safari!),
+      // or via Service Worker for local multi-tab Host/Peer windows.
+      if (P2P_SID && window.parent !== window) {
+        window.parent.postMessage(openMsg, window.location.origin, [mc.port2]);
+      } else if (navigator.serviceWorker && navigator.serviceWorker.controller) {
         navigator.serviceWorker.controller.postMessage(openMsg, [mc.port2]);
       } else {
         const hostWin = window.parent !== window ? window.parent : window.opener || window;

@@ -31,10 +31,15 @@ export function createP2pGuest({
   onApproved = () => {},
   onDisconnected = () => {},
 }) {
+  const p2pSid = `p2p_${Math.random().toString(36).slice(2, 10)}`;
   let signalWs = null;
   let pc = null;
   let mux = null;
   let pingTimer = null;
+  let swKeepaliveTimer = null;
+  let hbTimer = null;
+  let disconnectTimer = null;
+  let signalCloseTimer = null;
   let destroyed = false;
   let approved = false;
   let nextStreamId = 1;
@@ -124,6 +129,14 @@ export function createP2pGuest({
   const onSwMessage = (event) => {
     const msg = event.data;
     if (!msg || typeof msg !== "object") return;
+    if (msg.type === "livebook-bridge-probe") {
+      const replyPort = event.ports[0];
+      if (replyPort) {
+        replyPort.postMessage({ role: "p2p-guest", p2pSid, transport: "websocket" });
+        replyPort.close();
+      }
+      return;
+    }
     if (msg.type === "livebook-http-request" && event.ports[0]) {
       handleSwHttpRequest(msg, event.ports[0]);
     } else if (msg.type === "livebook-ws-open" && event.ports[0]) {
@@ -143,17 +156,36 @@ export function createP2pGuest({
     await ensureServiceWorkerReady(swUrl);
     navigator.serviceWorker.addEventListener("message", onSwMessage);
     window.addEventListener("message", onWindowMessage);
-    return new Promise((resolve) => {
-      const mc = new MessageChannel();
-      mc.port1.onmessage = (ev) => {
-        mc.port1.close();
-        resolve(ev.data);
-      };
-      navigator.serviceWorker.controller.postMessage(
-        { type: "livebook-p2p-register", transport: "websocket", shimSourceUrl },
-        [mc.port2]
-      );
-    });
+    const sendReg = () =>
+      new Promise((resolve) => {
+        if (!navigator.serviceWorker.controller) {
+          resolve({ ok: false });
+          return;
+        }
+        const mc = new MessageChannel();
+        mc.port1.onmessage = (ev) => {
+          mc.port1.close();
+          resolve(ev.data);
+        };
+        navigator.serviceWorker.controller.postMessage(
+          { type: "livebook-p2p-register", p2pSid, transport: "websocket", shimSourceUrl },
+          [mc.port2]
+        );
+      });
+    const res = await sendReg();
+    // Re-ping SW periodically so if Safari restarts an idle SW, p2pSid mapping stays live
+    swKeepaliveTimer = setInterval(() => {
+      if (destroyed) return;
+      try {
+        navigator.serviceWorker.controller?.postMessage({
+          type: "livebook-p2p-ping",
+          p2pSid,
+          transport: "websocket",
+          shimSourceUrl,
+        });
+      } catch {}
+    }, 15000);
+    return res;
   }
 
   function finishHttp(id) {
@@ -185,6 +217,22 @@ export function createP2pGuest({
     if (pingTimer) {
       clearInterval(pingTimer);
       pingTimer = null;
+    }
+    if (swKeepaliveTimer) {
+      clearInterval(swKeepaliveTimer);
+      swKeepaliveTimer = null;
+    }
+    if (hbTimer) {
+      clearInterval(hbTimer);
+      hbTimer = null;
+    }
+    if (disconnectTimer) {
+      clearTimeout(disconnectTimer);
+      disconnectTimer = null;
+    }
+    if (signalCloseTimer) {
+      clearTimeout(signalCloseTimer);
+      signalCloseTimer = null;
     }
 
     for (const w of httpWaiters.values()) {
@@ -250,19 +298,36 @@ export function createP2pGuest({
         const iceServers =
           Array.isArray(msg.iceServers) && msg.iceServers.length
             ? msg.iceServers
-            : [{ urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] }];
+            : [
+                { urls: "stun:stun.cloudflare.com:3478" },
+                { urls: "stun:stun.l.google.com:19302" },
+              ];
 
         onStatus("Establishing direct WebRTC P2P tunnel...");
         pc = new RTCPeerConnection({ iceServers });
 
         pc.onicecandidate = (iceEv) => {
-          if (iceEv.candidate) {
+          if (iceEv.candidate && iceEv.candidate.candidate) {
             signalSend({ type: "ice", payload: iceEv.candidate });
           }
         };
         pc.onconnectionstatechange = () => {
-          if (pc.connectionState === "failed" || pc.connectionState === "closed") {
-            disconnect("P2P connection to host was lost.");
+          const st = pc.connectionState;
+          if (st === "connected") {
+            if (disconnectTimer) {
+              clearTimeout(disconnectTimer);
+              disconnectTimer = null;
+            }
+          } else if (st === "disconnected") {
+            if (!disconnectTimer) {
+              disconnectTimer = setTimeout(() => {
+                if (pc && pc.connectionState !== "connected") {
+                  disconnect("P2P connection to host was lost.");
+                }
+              }, 15000);
+            }
+          } else if (st === "failed" || st === "closed") {
+            disconnect("P2P connection to host failed. If both devices are behind strict NAT/firewalls, configure TURN on collab.livemd.page.");
           }
         };
 
@@ -270,6 +335,11 @@ export function createP2pGuest({
         mux = createDataChannelMux(dc, {
           onCtrl: async (ctrl) => {
             if (!ctrl || typeof ctrl !== "object") return;
+            if (ctrl.op === "hb") {
+              mux.sendCtrl({ op: "hb-ack" });
+              return;
+            }
+            if (ctrl.op === "hb-ack") return;
 
             if (ctrl.op === "auth-challenge") {
               onStatus("Verifying invite key with host...");
@@ -291,13 +361,19 @@ export function createP2pGuest({
             if (ctrl.op === "approved") {
               approved = true;
               onStatus(`Connected to ${ctrl.hostName || "Host"}'s Livebook (P2P)`);
-              // Close signaling WebSocket once P2P DataChannel is live and approved: zero idle server usage!
-              try {
-                signalWs?.close(1000, "P2P established");
-              } catch {}
+              hbTimer = setInterval(() => {
+                if (mux?.isOpen()) mux.sendCtrl({ op: "hb" });
+              }, 10000);
+              // Give trickle ICE 20s to finish gathering before closing signaling socket
+              signalCloseTimer = setTimeout(() => {
+                if (approved && pc?.connectionState === "connected") {
+                  try { signalWs?.close(1000, "P2P established"); } catch {}
+                }
+              }, 20000);
               onApproved({
                 hostName: ctrl.hostName || "Host",
                 route: ctrl.route || "/",
+                p2pSid,
               });
               return;
             }

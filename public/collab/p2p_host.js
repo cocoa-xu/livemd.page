@@ -40,7 +40,10 @@ export function createP2pHost({
   const peers = new Map(); // peerId -> GuestPeer
   let signalWs = null;
   let pingTimer = null;
-  let iceServers = [{ urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] }];
+  let iceServers = [
+    { urls: "stun:stun.cloudflare.com:3478" },
+    { urls: "stun:stun.l.google.com:19302" },
+  ];
   let stopped = false;
   let autoApproveFlag = Boolean(autoApprove);
   let displayHostName = String(hostName || "Host").slice(0, 40);
@@ -86,6 +89,14 @@ export function createP2pHost({
     const p = peers.get(peerId);
     if (!p) return;
     peers.delete(peerId);
+    if (p.disconnectTimer) {
+      clearTimeout(p.disconnectTimer);
+      p.disconnectTimer = null;
+    }
+    if (p.hbTimer) {
+      clearInterval(p.hbTimer);
+      p.hbTimer = null;
+    }
     for (const w of p.wsMap.values()) {
       try { w.port.postMessage({ type: "close", code: 1001, reason: "Peer closed" }); w.port.close(); } catch {}
     }
@@ -241,6 +252,12 @@ export function createP2pHost({
         // Reject any traffic before explicit Host approval
         if (peer.status !== "connected") return;
 
+        if (msg.op === "hb") {
+          mux.sendCtrl({ op: "hb-ack" });
+          return;
+        }
+        if (msg.op === "hb-ack") return;
+
         if (msg.op === "http-req") {
           if (msg.hasBody) {
             peer.httpPending.set(msg.id, { meta: msg, chunks: [] });
@@ -302,6 +319,9 @@ export function createP2pHost({
     });
 
     peer.mux = mux;
+    peer.hbTimer = setInterval(() => {
+      if (mux.isOpen()) mux.sendCtrl({ op: "hb" });
+    }, 10000);
     const sendChallenge = () => {
       if (mux.isOpen()) {
         mux.sendCtrl({ op: "auth-challenge", nonce, roomId });
@@ -326,6 +346,8 @@ export function createP2pHost({
       nonce: "",
       remoteDescSet: false,
       pendingIce: [],
+      disconnectTimer: null,
+      hbTimer: null,
       cookieJar: new CookieJar(),
       httpPending: new Map(),
       wsMap: new Map(),
@@ -333,12 +355,25 @@ export function createP2pHost({
     peers.set(peerId, p);
 
     pc.onicecandidate = (ev) => {
-      if (ev.candidate) {
+      if (ev.candidate && ev.candidate.candidate) {
         signalSend({ type: "ice", to: peerId, payload: ev.candidate });
       }
     };
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === "failed" || pc.connectionState === "closed" || pc.connectionState === "disconnected") {
+      const st = pc.connectionState;
+      if (st === "connected") {
+        if (p.disconnectTimer) {
+          clearTimeout(p.disconnectTimer);
+          p.disconnectTimer = null;
+        }
+      } else if (st === "disconnected") {
+        // Grace period for transient WiFi/Safari ICE renegotiation before tearing down
+        if (!p.disconnectTimer) {
+          p.disconnectTimer = setTimeout(() => {
+            if (pc.connectionState !== "connected") cleanupPeer(peerId);
+          }, 15000);
+        }
+      } else if (st === "failed" || st === "closed") {
         cleanupPeer(peerId);
       }
     };

@@ -141,7 +141,32 @@ export class CookieJar {
   }
 }
 
-export async function guestHttpRequest(vm, port, req, cookieJar, hostHeader = "127.0.0.1:8080") {
+// Bound concurrent vsock HTTP connections so parallel font/asset bursts from Host
+// + P2P Guests never overwhelm unkernel vsock or trigger early EOF before headers.
+const MAX_CONCURRENT_GUEST_HTTP = 6;
+let activeGuestHttp = 0;
+const guestHttpQueue = [];
+
+function withGuestHttpSlot(fn) {
+  return new Promise((resolve, reject) => {
+    const run = async () => {
+      activeGuestHttp++;
+      try {
+        resolve(await fn());
+      } catch (err) {
+        reject(err);
+      } finally {
+        activeGuestHttp--;
+        const next = guestHttpQueue.shift();
+        if (next) next();
+      }
+    };
+    if (activeGuestHttp < MAX_CONCURRENT_GUEST_HTTP) run();
+    else guestHttpQueue.push(run);
+  });
+}
+
+async function guestHttpRequestOnce(vm, port, req, cookieJar, hostHeader = "127.0.0.1:8080") {
   const sock = await vm.connect(port);
   const writer = sock.writable.getWriter();
   const sb = new StreamBuffer(sock.readable.getReader());
@@ -241,6 +266,29 @@ export async function guestHttpRequest(vm, port, req, cookieJar, hostHeader = "1
     try { writer.releaseLock(); } catch {}
     try { sock.close(); } catch {}
   }
+}
+
+export async function guestHttpRequest(vm, port, req, cookieJar, hostHeader = "127.0.0.1:8080") {
+  const method = (req.method || "GET").toUpperCase();
+  const idempotent = method === "GET" || method === "HEAD";
+  const maxAttempts = idempotent ? 3 : 1;
+  let lastErr;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      return await withGuestHttpSlot(() => guestHttpRequestOnce(vm, port, req, cookieJar, hostHeader));
+    } catch (err) {
+      lastErr = err;
+      const msg = String(err?.message || err);
+      const retryable =
+        msg.includes("Guest closed connection before HTTP response headers") ||
+        msg.includes("Unexpected EOF") ||
+        msg.includes("reset") ||
+        msg.includes("closed");
+      if (!idempotent || !retryable || attempt + 1 >= maxAttempts) throw err;
+      await new Promise((r) => setTimeout(r, 120 * (attempt + 1)));
+    }
+  }
+  throw lastErr;
 }
 
 function encodeClientWsFrame(opcode, payloadBytes) {
@@ -465,6 +513,7 @@ export async function ensureServiceWorkerReady(swUrl = "/sw.js") {
     );
   }
   const reg = await navigator.serviceWorker.register(swUrl, { scope: "/" });
+  reg.update().catch(() => {});
   await navigator.serviceWorker.ready;
   if (!navigator.serviceWorker.controller) {
     await new Promise((resolve) => {
@@ -505,10 +554,20 @@ export function createLivebookHostBridge({
   const cookieJar = new CookieJar();
   const hostHeader = typeof location !== "undefined" ? location.host : `127.0.0.1:${port}`;
   let currentTransport = transport;
+  let swPingTimer = null;
 
   const onSwMessage = async (event) => {
     const msg = event.data;
     if (!msg || typeof msg !== "object") return;
+
+    if (msg.type === "livebook-bridge-probe") {
+      const replyPort = event.ports[0];
+      if (replyPort) {
+        replyPort.postMessage({ role: "host", transport: currentTransport });
+        replyPort.close();
+      }
+      return;
+    }
 
     if (msg.type === "livebook-http-request") {
       const replyPort = event.ports[0];
@@ -554,7 +613,19 @@ export function createLivebookHostBridge({
     await ensureServiceWorkerReady(swUrl);
     navigator.serviceWorker.addEventListener("message", onSwMessage);
     window.addEventListener("message", onWindowMessage);
-    return sendBridgeConfig(currentTransport);
+    const res = await sendBridgeConfig(currentTransport);
+    if (!swPingTimer) {
+      swPingTimer = setInterval(() => {
+        try {
+          navigator.serviceWorker.controller?.postMessage({
+            type: "livebook-bridge-register",
+            transport: currentTransport,
+            shimSourceUrl,
+          });
+        } catch {}
+      }, 20000);
+    }
+    return res;
   }
 
   async function sendBridgeConfig(nextTransport) {
@@ -576,6 +647,10 @@ export function createLivebookHostBridge({
   }
 
   function destroy() {
+    if (swPingTimer) {
+      clearInterval(swPingTimer);
+      swPingTimer = null;
+    }
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.removeEventListener("message", onSwMessage);
       try {
