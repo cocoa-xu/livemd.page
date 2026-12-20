@@ -1,8 +1,11 @@
 /*
+  Strict-Transport-Security: max-age=31536000; includeSubDomains; preload
   Cross-Origin-Opener-Policy: same-origin
   Cross-Origin-Embedder-Policy: require-corp
   Cross-Origin-Resource-Policy: same-origin
   X-Content-Type-Options: nosniff
+  X-Frame-Options: SAMEORIGIN
+  Content-Security-Policy: frame-ancestors 'self'; object-src 'none'; base-uri 'self'
   Referrer-Policy: strict-origin-when-cross-origin
 
 /
@@ -16,6 +19,11 @@
 
 /version.json
   Cache-Control: no-cache, no-store, must-revalidate
+
+/og-image.png
+  ! Cross-Origin-Resource-Policy
+  Cross-Origin-Resource-Policy: cross-origin
+  Cache-Control: public, max-age=86400
 
 /app.js
   Cache-Control: public, max-age=0, must-revalidate

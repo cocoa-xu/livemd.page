@@ -1,12 +1,18 @@
 {
   "name": "livemd-page",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
-  "description": "Run Livebook (.livemd), Elixir, Kino, and Pythonx directly in your browser on WebAssembly Linux.",
+  "license": "Apache-2.0",
+  "description": "Run Livebook (.livemd), Elixir, Kino, Pythonx, and PostgreSQL 17 directly in your browser on WebAssembly Linux.",
   "scripts": {
     "build": "node scripts/prepare_pages.mjs",
-    "dev": "node scripts/dev_server.mjs"
+    "build:staging": "node scripts/prepare_pages.mjs && node scripts/build_dist.mjs --env staging",
+    "build:prod": "node scripts/prepare_pages.mjs && node scripts/build_dist.mjs --env prod",
+    "build:all": "node scripts/prepare_pages.mjs && node scripts/build_dist.mjs --all",
+    "build:wasm": "node scripts/build_standalone_wasm.mjs",
+    "dev": "node scripts/dev_server.mjs",
+    "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
     "fzstd": "^0.1.1",

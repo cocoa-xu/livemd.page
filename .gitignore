@@ -7,6 +7,10 @@ wrangler.toml
 # Generated during build (npm run build)
 public/unkernel/
 public/vendor/fzstd.mjs
+.dist-prod/
+.dist-staging/
+.dist-live-prod/
+.dist-live-staging/
 
 # Large runtime images hosted separately on R2
 public/distros/

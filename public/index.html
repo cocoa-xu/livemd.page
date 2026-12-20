@@ -4,14 +4,25 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>livemd.page, Run Livebook in Your Browser</title>
-  <meta name="description" content="Run Livebook (.livemd), Elixir, Kino, and Pythonx directly in your browser on WebAssembly Linux with persistent local OPFS storage." />
+  <meta name="description" content="Run Livebook (.livemd), Elixir, Kino, Pythonx, and PostgreSQL 17 directly in your browser on WebAssembly Linux with persistent local OPFS storage and encrypted WebRTC P2P sharing." />
+  <link rel="canonical" href="https://livemd.page/" />
   <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="livemd.page" />
   <meta property="og:url" content="https://livemd.page/" />
   <meta property="og:title" content="livemd.page, Run Livebook in Your Browser" />
-  <meta property="og:description" content="Zero-install browser Livebook running real aarch64 Linux, OTP 29, Elixir 1.20, Kino, and Pythonx locally via WebAssembly." />
+  <meta property="og:description" content="Zero-install browser Livebook running real aarch64 Linux, OTP 29, Elixir 1.20, Kino, Pythonx 3.13, and PostgreSQL 17 locally via WebAssembly." />
+  <meta property="og:image" content="https://livemd.page/og-image.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="livemd.page running Livebook in a browser tab on WebAssembly Linux" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="livemd.page, Run Livebook in Your Browser" />
+  <meta name="twitter:description" content="Zero-install browser Livebook with OTP 29, Elixir 1.20, Kino, Pythonx 3.13, PostgreSQL 17, and WebRTC P2P collaboration." />
+  <meta name="twitter:image" content="https://livemd.page/og-image.png" />
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-  <link rel="stylesheet" href="/vendor/xterm.min.css" />
+  <link rel="preload" href="https://images.livemd.page/manifest.json" as="fetch" crossorigin />
   <link rel="stylesheet" href="/app.css" />
+  <script src="/runtime_config.js"></script>
 </head>
 <body>
   <header id="topbar" role="banner">
@@ -20,14 +31,14 @@
         <img src="/favicon.svg" alt="" class="brand-logo" />
         <span class="brand-name">livemd.page</span>
       </a>
-      <button id="btn-status" class="status-pill" type="button" title="Open VM & storage settings">
+      <button id="btn-status" class="status-pill" type="button" title="Open VM and storage settings">
         <span id="status-dot" class="dot busy"></span>
         <span id="status-text">Starting...</span>
       </button>
       <div class="tb-sep"></div>
-      <button id="btn-open-url" class="tb-btn primary" type="button" title="Open a .livemd file from GitHub, URL, or your computer">
+      <button id="btn-open-url" class="tb-btn primary" type="button" title="Open a .livemd file or GitHub/GitLab repository (Cmd/Ctrl+O)">
         <span id="ico-open-url" class="ico"></span>
-        <span class="lbl">Open .livemd</span>
+        <span class="lbl">Open</span>
       </button>
       <button id="btn-badge" class="tb-btn" type="button" title="Generate a README badge for any GitHub .livemd notebook">
         <span id="ico-badge" class="ico"></span>
@@ -48,21 +59,39 @@
     </div>
 
     <div class="tb-right">
-      <button id="btn-files" class="tb-btn" type="button" title="Open shared 8 GiB OPFS personal drive (/home/user)">
+      <button id="btn-ai" class="tb-btn" type="button" title="Open BYOK AI Notebook Assistant (Cmd/Ctrl+Shift+I)">
+        <span id="ico-ai" class="ico"></span>
+        <span class="lbl tb-hide-sm">AI</span>
+      </button>
+      <button id="btn-files" class="tb-btn" type="button" title="Open shared OPFS personal drive and local mounts (Cmd/Ctrl+Shift+E)">
         <span id="ico-files" class="ico"></span>
         <span class="lbl">Files</span>
         <span id="files-pill-size" class="pill-meta tb-hide-md">8 GiB</span>
       </button>
-      <button id="btn-terminal" class="tb-btn" type="button" title="Toggle Linux & IEx terminal">
+      <button id="btn-terminal" class="tb-btn" type="button" title="Toggle Linux and IEx terminal (Cmd/Ctrl+J)">
         <span id="ico-terminal" class="ico"></span>
         <span class="lbl tb-hide-sm">Terminal</span>
       </button>
-      <button id="btn-settings" class="tb-btn icon-only" type="button" title="Machine, storage, and session settings">
+      <button id="btn-shortcuts" class="tb-btn icon-only tb-hide-sm" type="button" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">
+        <span style="font-family:var(--font-mono);font-size:12px;font-weight:700;">?</span>
+      </button>
+      <button id="btn-settings" class="tb-btn icon-only" type="button" title="Machine, storage, and session settings (Cmd/Ctrl+,)" aria-label="Settings">
         <span id="ico-settings" class="ico"></span>
       </button>
-      <button id="btn-theme" class="tb-btn icon-only" type="button" title="Toggle light or dark theme"></button>
+      <button id="btn-theme" class="tb-btn icon-only" type="button" title="Toggle light or dark theme" aria-label="Toggle theme"></button>
     </div>
   </header>
+
+  <div id="temp-storage-banner" class="temp-storage-banner" role="alert" hidden>
+    <div class="temp-banner-text">
+      <strong>Temporary memory mode</strong>
+      <span id="temp-storage-reason">Persistent OPFS storage is unavailable in this browser session. Notebooks in /home/user will be lost on reload unless exported.</span>
+    </div>
+    <div class="inline-actions">
+      <button id="btn-temp-export" class="btn sm primary" type="button">Export Backup</button>
+      <button id="btn-temp-dismiss" class="btn subtle sm" type="button">Dismiss</button>
+    </div>
+  </div>
 
   <main id="workspace">
     <section id="stage" aria-label="Livebook workspace">
@@ -72,12 +101,20 @@
             <img src="/favicon.svg" alt="" class="boot-logo" />
             <div>
               <h1>livemd.page</h1>
-              <p class="boot-sub">Livebook, Elixir 1.20, Kino, and Pythonx running locally in your browser.</p>
+              <p class="boot-sub">Livebook, Elixir 1.20, Kino, Pythonx, and PostgreSQL 17 running locally in your browser.</p>
             </div>
           </div>
           <div class="boot-progress-row" id="boot-progress-row">
             <span id="boot-spinner" class="spinner"></span>
             <span id="boot-status">Initializing shared browser Linux runtime...</span>
+          </div>
+          <div id="webview-warning-panel" class="webview-warning-panel" hidden>
+            <p class="field-hint" id="webview-warning-text">
+              This in-app browser disables Service Workers, which are required to run Livebook locally. Copy the link below and open it in Safari or Chrome.
+            </p>
+            <div class="inline-actions">
+              <button id="btn-webview-copy" class="btn primary sm" type="button">Copy Full Link</button>
+            </div>
           </div>
           <div id="guest-join-panel" class="guest-join-panel" hidden>
             <label class="field-label" for="inp-guest-name">Your display name</label>
@@ -98,9 +135,21 @@
             Livebook is created and maintained by <a href="https://dashbit.co/" target="_blank" rel="noopener noreferrer">Dashbit</a>.
             livemd.page is an independent community project running official Livebook on WebAssembly Linux via
             <a href="https://github.com/pithings/unkernel" target="_blank" rel="noopener noreferrer">unkernel</a>.
+            <a href="/terms" target="_blank" rel="noopener noreferrer">Terms and Privacy</a>
           </p>
         </div>
       </div>
+
+      <div id="busy-overlay" class="busy-overlay" hidden>
+        <div class="busy-card">
+          <div class="busy-head">
+            <span class="spinner"></span>
+            <h3 id="busy-title">Working...</h3>
+          </div>
+          <ul id="busy-steps" class="busy-steps"></ul>
+        </div>
+      </div>
+
       <div id="iframe-host" class="iframe-host" style="display:none;"></div>
     </section>
 
@@ -120,6 +169,21 @@
       <div id="term-mount" class="term-mount"></div>
     </section>
 
+    <!-- Slide-over AI Notebook Assistant Drawer -->
+    <aside id="ai-drawer" class="side-drawer ai-drawer" aria-label="AI Notebook Assistant" hidden>
+      <div class="drawer-head">
+        <div class="drawer-title">
+          <span id="ico-ai-head" class="ico"></span>
+          <span>AI Assistant</span>
+          <span class="drawer-sub">BYOK</span>
+        </div>
+        <div class="drawer-actions">
+          <button id="btn-ai-close" class="btn subtle sm" type="button">Close</button>
+        </div>
+      </div>
+      <div id="ai-mount" class="ai-mount"></div>
+    </aside>
+
     <!-- Slide-over Files Drawer -->
     <aside id="files-drawer" class="side-drawer" aria-label="Personal Drive Files" hidden>
       <div class="drawer-head">
@@ -128,14 +192,16 @@
           <span>Files</span>
         </div>
         <div class="drawer-actions">
+          <button id="btn-files-mount" class="btn sm" type="button" title="Mount a local folder from your computer into /mnt/local">Mount Folder</button>
           <button id="btn-files-close" class="btn subtle sm" type="button">Close</button>
         </div>
       </div>
 
       <div class="files-toolbar">
         <div class="seg-tabs">
-          <button id="btn-root-drive" class="seg-tab active" type="button" title="Personal 8 GiB OPFS drive (/home/user)">My Drive</button>
+          <button id="btn-root-drive" class="seg-tab active" type="button" title="Personal OPFS drive (/home/user)">My Drive</button>
           <button id="btn-root-workspace" class="seg-tab" type="button" title="System workspace (/workspace)">Workspace</button>
+          <button id="btn-root-local" class="seg-tab" type="button" hidden title="Mounted local folder (/mnt/local)">Local</button>
         </div>
         <div class="files-tool-btns">
           <input id="files-upload-input" type="file" multiple hidden />
@@ -170,7 +236,7 @@
       <div class="drawer-head">
         <div class="drawer-title">
           <span id="ico-settings-head" class="ico"></span>
-          <span>Machine & Settings</span>
+          <span>Machine and Settings</span>
         </div>
         <div class="drawer-actions">
           <button id="btn-settings-close" class="btn subtle sm" type="button">Close</button>
@@ -197,6 +263,19 @@
           </div>
         </div>
 
+        <div class="setting-block" id="pg-block">
+          <div class="setting-head">
+            <div>
+              <div class="setting-title">PostgreSQL 17 (Opt-In Add-On)</div>
+              <div class="setting-desc" id="st-pg-desc">Zero bytes downloaded until started. Enables local KinoDB and Postgrex SQL cells on 127.0.0.1:5432.</div>
+            </div>
+            <div class="inline-actions">
+              <button id="btn-pg-toggle" class="btn primary sm" type="button">Start PG 17</button>
+              <button id="btn-pg-snippet" class="btn sm" type="button" hidden>Copy KinoDB Cell</button>
+            </div>
+          </div>
+        </div>
+
         <div class="setting-block">
           <div class="setting-head">
             <div>
@@ -219,19 +298,16 @@
               <div class="setting-title">LiveView Transport</div>
               <div class="setting-desc">Switch between RFC 6455 WebSocket and HTTP LongPoll.</div>
             </div>
-            <select id="sel-transport" class="clean-select">
-              <option value="websocket">WebSocket</option>
-              <option value="longpoll">LongPoll</option>
-            </select>
+            <div id="dd-transport" class="dd-slot"></div>
           </div>
         </div>
 
         <div class="setting-block">
           <div class="setting-title">Wisp Network Gateway</div>
-          <div class="setting-desc" id="st-net">Outbound internet for Mix.install and Python uv.</div>
+          <div class="setting-desc" id="st-net">Outbound internet for Mix.install and Python uv. Hex packages also accelerate via read-only edge mirror.</div>
           <div class="input-row">
             <input id="inp-wisp" type="text" placeholder="wss://wisp.livemd.page/" />
-            <button id="btn-wisp-save" class="btn sm" type="button">Apply & Reboot</button>
+            <button id="btn-wisp-save" class="btn sm" type="button">Apply and Reboot</button>
           </div>
         </div>
 
@@ -264,7 +340,7 @@
         </div>
 
         <div class="setting-block">
-          <div class="setting-title">Portable Personal Drive Backup & Privacy</div>
+          <div class="setting-title">Portable Personal Drive Backup and Privacy</div>
           <div class="setting-desc">
             Export /home/user (notebooks, files, and Livebook Hubs/Secrets in .livebook) as a portable archive or AES-256-GCM encrypted backup, import it anywhere, or wipe it completely from this browser.
           </div>
@@ -288,47 +364,50 @@
         <div class="setting-block">
           <div class="setting-head">
             <div>
-              <div class="setting-title">Session & Updates</div>
-              <div class="setting-desc" id="st-ver-desc">Save live VM snapshot locally, check updates, or reboot.</div>
+              <div class="setting-title">Session and Updates</div>
+              <div class="setting-desc" id="st-ver-desc">Save live VM snapshot locally, restart Livebook, check updates, or reboot.</div>
             </div>
           </div>
           <div class="inline-actions" style="margin-top:8px;">
             <button id="btn-suspend" class="btn sm" type="button">Suspend Session</button>
+            <button id="btn-restart-lb" class="btn sm" type="button">Restart Livebook</button>
             <button id="btn-check-upd" class="btn sm" type="button">Check Updates</button>
             <button id="btn-reboot" class="btn danger sm" type="button">Reboot VM</button>
           </div>
         </div>
 
         <div class="legal-box">
-          <strong>About & Attribution</strong>
+          <strong>About and Attribution</strong>
           <p>
             Livebook is created and maintained by <a href="https://dashbit.co/" target="_blank" rel="noopener noreferrer">Dashbit</a>.
             <code>livemd.page</code> is an independent community project that runs official Livebook inside your browser on WebAssembly Linux.
           </p>
           <p>
-            Source and issues:
+            Source and issues on
             <a href="https://github.com/cocoa-xu/livemd.page" target="_blank" rel="noopener noreferrer">github.com/cocoa-xu/livemd.page</a>
+            and
+            <a href="/terms" target="_blank" rel="noopener noreferrer">Terms and Privacy</a>
           </p>
         </div>
       </div>
     </aside>
   </main>
 
-  <!-- Modal: Open .livemd from URL or local file -->
+  <!-- Modal: Open .livemd or GitHub/GitLab Repository -->
   <div id="modal-open" class="modal-backdrop" hidden>
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-open-title">
       <div class="modal-head">
-        <h2 id="modal-open-title">Open a .livemd Notebook</h2>
+        <h2 id="modal-open-title">Open Notebook or Repository</h2>
         <button id="btn-modal-open-close" class="btn subtle sm" type="button">Close</button>
       </div>
       <div class="modal-body">
-        <label class="field-label" for="inp-open-url">GitHub, Gist, or raw .livemd URL</label>
+        <label class="field-label" for="inp-open-url">GitHub/GitLab repository, Gist, or raw HTTPS .livemd URL</label>
         <div class="input-row">
-          <input id="inp-open-url" type="url" placeholder="https://github.com/owner/repo/blob/main/notebook.livemd" />
+          <input id="inp-open-url" type="text" placeholder="owner/repo, GitHub/GitLab URL, or raw .livemd URL" />
           <button id="btn-open-url-go" class="btn primary" type="button">Open</button>
         </div>
         <p class="field-hint">
-          GitHub blob links and Gist links are automatically converted to raw URLs and saved to <code>/home/user/imported/</code>.
+          Supports single <code>.livemd</code> links and multi-file repositories such as <code>owner/repo</code>, <code>owner/repo@ref</code>, <code>github.com/owner/repo/tree/main/subdir</code>, or <code>gitlab:group/project</code>. Saved into <code>/home/user/imported/</code>.
         </p>
 
         <div class="modal-divider"><span>or open a local file</span></div>
@@ -343,6 +422,70 @@
     </div>
   </div>
 
+  <!-- Modal: Confirm External URL / Repo / Fragment Import -->
+  <div id="modal-confirm-import" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-confirm-title">
+      <div class="modal-head">
+        <h2 id="modal-confirm-title">Import External Content</h2>
+        <button id="btn-confirm-import-cancel" class="btn subtle sm" type="button">Cancel</button>
+      </div>
+      <div class="modal-body">
+        <p class="field-hint" id="confirm-import-summary">
+          Review the external source before saving files into <code>/home/user/imported/</code>.
+        </p>
+        <div class="confirm-source-box">
+          <div class="confirm-source-label" id="confirm-import-kind">External Source</div>
+          <code id="confirm-import-target" class="confirm-source-val"></code>
+        </div>
+        <p class="field-hint">
+          Livebook notebooks can execute arbitrary Elixir, Python, and browser code inside this origin when you evaluate cells. Although AI API keys are never written to /home/user OPFS or .livemd files, untrusted notebooks run in the same browser origin as host-stored AI keys. Only evaluate untrusted notebooks in a clean session without saved API keys.
+        </p>
+        <div class="inline-actions" style="justify-content:flex-end;margin-top:6px;">
+          <button id="btn-confirm-import-no" class="btn subtle" type="button">Skip</button>
+          <button id="btn-confirm-import-yes" class="btn primary" type="button">Import and Open</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Mount Local Folder -->
+  <div id="modal-mount" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-mount-title">
+      <div class="modal-head">
+        <h2 id="modal-mount-title">Mount Local Folder</h2>
+        <button id="btn-modal-mount-close" class="btn subtle sm" type="button">Close</button>
+      </div>
+      <div class="modal-body">
+        <p class="field-hint">
+          Mount a folder from your computer directly at <code>/mnt/local</code> (and symlink <code>/home/user/local</code>) with zero copying into browser OPFS.
+        </p>
+        <div id="mount-active-box" class="share-sub-box" hidden>
+          <div class="setting-head">
+            <div>
+              <div class="setting-title" id="mount-active-name">Mounted folder</div>
+              <div class="setting-desc" id="mount-active-mode">Mounted at /mnt/local</div>
+            </div>
+            <button id="btn-mount-unmount" class="btn danger sm" type="button">Unmount</button>
+          </div>
+        </div>
+        <div id="mount-picker-box">
+          <label class="field-label">Access mode</label>
+          <div class="seg-tabs" id="seg-mount-mode" style="width:100%;margin-top:4px;">
+            <button class="seg-tab active" data-mode="ro" type="button" style="flex:1;">Read-Only (Safe)</button>
+            <button class="seg-tab" data-mode="rw" type="button" style="flex:1;">Read and Write</button>
+          </div>
+          <p class="field-hint" style="margin-top:8px;">
+            Requires Chromium File System Access API (<code>showDirectoryPicker</code>). Read and Write lets Livebook cells modify files on your host folder directly.
+          </p>
+          <div id="mount-modal-msg" class="modal-msg"></div>
+          <div class="inline-actions" style="justify-content:flex-end;margin-top:6px;">
+            <button id="btn-mount-pick" class="btn primary" type="button">Choose Folder</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Modal: README Badge Generator -->
   <div id="modal-badge" class="modal-backdrop" hidden>
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-badge-title">
@@ -351,8 +494,8 @@
         <button id="btn-modal-badge-close" class="btn subtle sm" type="button">Close</button>
       </div>
       <div class="modal-body">
-        <label class="field-label" for="inp-badge-url">Public .livemd URL (GitHub, Gist, or raw HTTPS)</label>
-        <input id="inp-badge-url" type="url" placeholder="https://github.com/owner/repo/blob/main/tutorial.livemd" />
+        <label class="field-label" for="inp-badge-url">Public .livemd URL or GitHub/GitLab repository</label>
+        <input id="inp-badge-url" type="text" placeholder="https://github.com/owner/repo/blob/main/tutorial.livemd or owner/repo" />
 
         <div class="badge-preview-box">
           <span class="field-label" style="margin:0;">Preview</span>
@@ -397,7 +540,7 @@
       <div class="modal-body">
         <div id="share-setup-view">
           <p class="field-hint">
-            All traffic flows peer-to-peer over DTLS-encrypted WebRTC DataChannels, and the invite secret stays in the URL fragment so our signaling server never sees it.
+            All traffic flows peer-to-peer over DTLS-encrypted WebRTC DataChannels with mutual 256-bit authentication. Visitors open on an isolated viewer origin and never see your OPFS drive.
           </p>
 
           <label class="field-label" style="margin-top:8px;">What to share</label>
@@ -408,10 +551,10 @@
 
           <div id="share-app-options" class="share-sub-box" hidden>
             <div class="setting-head">
-              <label class="field-label" for="sel-share-app" style="margin:0;">Deployed Livebook App</label>
+              <label class="field-label" style="margin:0;">Deployed Livebook App</label>
               <button id="btn-refresh-apps" class="btn subtle sm" type="button">Refresh Apps</button>
             </div>
-            <select id="sel-share-app" class="clean-select" style="width:100%;margin-top:6px;"></select>
+            <div id="dd-share-app" class="dd-slot" style="margin-top:6px;width:100%;"></div>
             <div id="share-app-empty-hint" class="field-hint" style="margin-top:6px;" hidden>
               No deployed Livebook apps detected yet. Open a notebook and click Deploy (rocket icon) to deploy an app first, or pick "All deployed apps".
             </div>
@@ -425,14 +568,14 @@
           </div>
 
           <div id="share-full-hint" class="field-hint" style="margin-top:6px;">
-            Collaborators can edit and run notebooks inside Livebook with their own cursor, and cannot access your Settings drawer, Terminal drawer, or OPFS backups.
+            Collaborators can edit and run notebooks inside Livebook with their own cursor, and cannot access your Settings drawer, Terminal drawer, AI keys, or OPFS backups.
           </div>
 
           <label class="field-label" for="inp-host-name" style="margin-top:8px;">Your host display name</label>
           <input id="inp-host-name" type="text" maxlength="40" placeholder="Host" />
           <label class="check-row" style="margin-top:8px;">
             <input id="chk-auto-approve" type="checkbox" />
-            <span>Auto-approve anyone with the invite link (off prompts you before each visitor joins)</span>
+            <span>Share (Open) auto-approve anyone with the link (off requires manual approval before WebRTC starts)</span>
           </label>
           <div id="share-modal-msg" class="modal-msg"></div>
           <div class="inline-actions" style="justify-content:flex-end;margin-top:6px;">
@@ -446,11 +589,19 @@
           <div class="input-row">
             <input id="out-share-link" type="text" readonly />
             <button id="btn-copy-share-link" class="btn primary sm" type="button">Copy Link</button>
+            <button id="btn-share-rotate" class="btn sm" type="button" title="Generate a fresh room ID and secret key">New Link</button>
           </div>
-          <label class="check-row" style="margin-top:8px;">
-            <input id="chk-auto-approve-live" type="checkbox" />
-            <span>Auto-approve guests with this link</span>
-          </label>
+          <div class="share-qr-row">
+            <div id="share-qr-wrap" class="share-qr-wrap" aria-label="Invite link QR code"></div>
+            <div class="share-qr-meta">
+              <div class="setting-title" id="share-access-label">Approval required</div>
+              <div class="field-hint" style="margin-top:4px;">Scan on phone or tablet to open on the isolated live viewer. No local VM download needed.</div>
+              <label class="check-row" style="margin-top:8px;">
+                <input id="chk-auto-approve-live" type="checkbox" />
+                <span>Auto-approve guests with this link</span>
+              </label>
+            </div>
+          </div>
 
           <div id="share-pending-wrap" hidden style="margin-top:10px;">
             <div class="field-label">Waiting for approval</div>
@@ -470,10 +621,32 @@
     </div>
   </div>
 
+  <!-- Modal: Keyboard Shortcuts Reference -->
+  <div id="modal-shortcuts" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-shortcuts-title">
+      <div class="modal-head">
+        <h2 id="modal-shortcuts-title">Keyboard Shortcuts</h2>
+        <button id="btn-modal-shortcuts-close" class="btn subtle sm" type="button">Close</button>
+      </div>
+      <div class="modal-body">
+        <div class="shortcuts-grid">
+          <div class="shortcut-row"><span>Open Notebook or Repository</span><kbd>Cmd/Ctrl + O</kbd></div>
+          <div class="shortcut-row"><span>Toggle Terminal Drawer</span><kbd>Cmd/Ctrl + J</kbd></div>
+          <div class="shortcut-row"><span>Toggle Files Drawer</span><kbd>Cmd/Ctrl + Shift + E</kbd></div>
+          <div class="shortcut-row"><span>Toggle AI Assistant</span><kbd>Cmd/Ctrl + Shift + I</kbd></div>
+          <div class="shortcut-row"><span>Toggle Settings Drawer</span><kbd>Cmd/Ctrl + ,</kbd></div>
+          <div class="shortcut-row"><span>Show Keyboard Shortcuts</span><kbd>?</kbd></div>
+          <div class="shortcut-row"><span>Close Modals and Drawers</span><kbd>Esc</kbd></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Context Menu for Terminal Tabs -->
+  <div id="term-ctx-menu" class="ctx-menu" role="menu" hidden></div>
+
   <div id="toast-stack" class="toast-stack"></div>
 
-  <script src="/vendor/xterm.min.js"></script>
-  <script src="/vendor/addon-fit.min.js"></script>
   <script type="module" src="/app.js"></script>
 </body>
 </html>

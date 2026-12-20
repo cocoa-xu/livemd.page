@@ -1,7 +1,18 @@
 {
+  // livemd.page production static site (livemd.page)
+  // Built into ./.dist-prod via `node scripts/build_dist.mjs --env prod`
   "name": "livemd-page",
+  "main": "site-worker.js",
   "compatibility_date": "2026-12-01",
+  "routes": [
+    { "pattern": "livemd.page", "custom_domain": true }
+  ],
+  "vars": {
+    "ALLOW_INDEXING": "1"
+  },
   "assets": {
-    "directory": "./public"
+    "directory": "./.dist-prod",
+    "binding": "ASSETS",
+    "run_worker_first": ["/", "/index.html", "/terms", "/terms/", "/terms.html", "/s/*", "/livebook", "/livebook/*"]
   }
 }

@@ -1,7 +1,10 @@
 // ============================================================================
 // livemd.page, Local VM Session Store (Single-Slot IndexedDB Snapshot),
-// Persistent Network MAC, SemVer Image Manifest Pinning & Update Checks
+// Persistent Network MAC, SemVer Image Manifest Pinning, SHA-256 Verified
+// Preboot Fetching & Off-Main-Thread Zstd Decompression
 // ============================================================================
+
+import { createSha256 } from "./opfs_snap_cache.js";
 
 const DB_NAME = "livemd_page_vm_session_v1";
 const STORE_NAME = "session";
@@ -15,6 +18,409 @@ const LS_UI_STATE = "livemd_ui_state_v1";
 const PREBOOT_CACHE_NAME = "livemd_preboot_v1";
 
 export const PREBOOT_DEFAULT_MAC = "02:4c:69:76:65:01";
+
+let zstdWorkerReqId = 1;
+
+function normalizeSha256Hex(raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim().toLowerCase();
+  return /^[a-f0-9]{64}$/.test(trimmed) ? trimmed : "";
+}
+
+function createAbortError(message = "Snapshot operation aborted") {
+  const err = new Error(message);
+  err.name = "AbortError";
+  return err;
+}
+
+/**
+ * Compute lowercase 64-char SHA-256 hex digest using WebCrypto
+ * `crypto.subtle.digest("SHA-256", bytes)` with pure-JS fallback when subtle
+ * crypto is unavailable.
+ */
+export async function sha256Hex(bytes) {
+  const view =
+    bytes instanceof Uint8Array
+      ? bytes
+      : bytes instanceof ArrayBuffer
+        ? new Uint8Array(bytes)
+        : ArrayBuffer.isView(bytes)
+          ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+          : new Uint8Array(bytes || 0);
+
+  if (typeof crypto !== "undefined" && crypto?.subtle && typeof crypto.subtle.digest === "function") {
+    const digestBuf = await crypto.subtle.digest("SHA-256", view);
+    const digestBytes = new Uint8Array(digestBuf);
+    let hex = "";
+    for (let i = 0; i < digestBytes.length; i++) {
+      hex += digestBytes[i].toString(16).padStart(2, "0");
+    }
+    return hex;
+  }
+
+  return createSha256().update(view).digestHex();
+}
+
+/**
+ * Resolve the virtual/raw `.kwsnap` URL for native HTTP Content-Encoding: zstd/br
+ * downloads. Prefers `preboot.rawUrl` when present, otherwise derives `.kwsnap` /
+ * `.kwsnap3` from a `.kwsnap.zst` / `.kwsnap3.zst` URL while enforcing same-origin
+ * safety.
+ */
+export function resolveNativePrebootUrl(preboot, baseUrl = null) {
+  if (!preboot || typeof preboot !== "object") return null;
+
+  const fallbackOrigin =
+    typeof globalThis.location?.href === "string" && globalThis.location.href.startsWith("http")
+      ? globalThis.location.href
+      : "https://livemd.page/";
+
+  let effectiveBase = fallbackOrigin;
+  let expectedOrigin = null;
+  if (typeof baseUrl === "string" && baseUrl.trim()) {
+    try {
+      const b = new URL(baseUrl.trim(), fallbackOrigin);
+      effectiveBase = b.href;
+      expectedOrigin = b.origin;
+    } catch {
+      return null;
+    }
+  } else if (typeof preboot.url === "string" && /^https?:\/\//i.test(preboot.url.trim())) {
+    try {
+      const u = new URL(preboot.url.trim());
+      effectiveBase = u.href;
+      expectedOrigin = u.origin;
+    } catch {
+      return null;
+    }
+  } else if (typeof globalThis.location?.origin === "string" && globalThis.location.origin !== "null") {
+    expectedOrigin = globalThis.location.origin;
+  }
+
+  let candidate = null;
+  let wasRelative = false;
+
+  if (typeof preboot.rawUrl === "string" && preboot.rawUrl.trim()) {
+    candidate = preboot.rawUrl.trim();
+    wasRelative = candidate.startsWith("/") && !candidate.startsWith("//");
+  } else if (typeof preboot.url === "string" && preboot.url.trim()) {
+    const rawUrlStr = preboot.url.trim();
+    wasRelative = rawUrlStr.startsWith("/") && !rawUrlStr.startsWith("//");
+    try {
+      const parsed = new URL(rawUrlStr, effectiveBase);
+      if (
+        !parsed.pathname.endsWith(".kwsnap.zst") &&
+        !parsed.pathname.endsWith(".kwsnap3.zst")
+      ) {
+        return null;
+      }
+      parsed.pathname = parsed.pathname.slice(0, -".zst".length);
+      candidate = wasRelative ? parsed.pathname + parsed.search : parsed.href;
+    } catch {
+      return null;
+    }
+  }
+
+  if (!candidate) return null;
+
+  try {
+    const resolved = new URL(candidate, effectiveBase);
+    if (resolved.protocol !== "https:" && resolved.protocol !== "http:") {
+      return null;
+    }
+    const locOrigin =
+      typeof globalThis.location?.origin === "string" && globalThis.location.origin !== "null"
+        ? globalThis.location.origin
+        : null;
+    if (expectedOrigin && resolved.origin !== expectedOrigin && resolved.origin !== locOrigin) {
+      return null;
+    }
+    if (wasRelative || (locOrigin && resolved.origin === locOrigin && !baseUrl && !/^https?:\/\//i.test(preboot.url || ""))) {
+      return resolved.pathname + resolved.search;
+    }
+    return resolved.href;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Decompress a zstd-compressed snapshot off the main thread via `/zstd_worker.js`
+ * with zero-copy ArrayBuffer transfer and automatic main-thread `/vendor/fzstd.mjs`
+ * fallback if Worker creation/handshake/execution fails.
+ *
+ * Enforces optional `expectedCompressedSha256` and `expectedRawSha256` integrity
+ * checks on BOTH worker and fallback paths.
+ */
+export async function decompressZstdOffMainThread(
+  zstBytes,
+  {
+    expectedCompressedSha256 = null,
+    expectedRawSha256 = null,
+    signal = null,
+    workerUrl = "/zstd_worker.js",
+  } = {}
+) {
+  if (signal?.aborted) {
+    throw createAbortError("Snapshot decompression aborted");
+  }
+  const inputBytes =
+    zstBytes instanceof Uint8Array
+      ? zstBytes
+      : zstBytes instanceof ArrayBuffer
+        ? new Uint8Array(zstBytes)
+        : ArrayBuffer.isView(zstBytes)
+          ? new Uint8Array(zstBytes.buffer, zstBytes.byteOffset, zstBytes.byteLength)
+          : null;
+  if (!inputBytes || inputBytes.byteLength === 0) {
+    throw new Error("Empty zstd snapshot buffer");
+  }
+
+  const normExpCompressed = expectedCompressedSha256 ? normalizeSha256Hex(expectedCompressedSha256) : null;
+  if (expectedCompressedSha256 && !normExpCompressed) {
+    throw new Error("Invalid expectedCompressedSha256 format");
+  }
+  const normExpRaw = expectedRawSha256 ? normalizeSha256Hex(expectedRawSha256) : null;
+  if (expectedRawSha256 && !normExpRaw) {
+    throw new Error("Invalid expectedRawSha256 format");
+  }
+
+  let fallbackBytes = inputBytes;
+
+  if (typeof Worker === "function") {
+    let worker = null;
+    let activeTimer = null;
+    let activeReject = null;
+    const onAbort = () => {
+      if (activeTimer !== null) {
+        clearTimeout(activeTimer);
+        activeTimer = null;
+      }
+      if (worker) {
+        try { worker.terminate(); } catch {}
+        worker = null;
+      }
+      const rej = activeReject;
+      activeReject = null;
+      if (rej) rej(createAbortError("Snapshot decompression aborted"));
+    };
+
+    try {
+      if (signal?.aborted) {
+        throw createAbortError("Snapshot decompression aborted");
+      }
+      worker = new Worker(workerUrl, { type: "module" });
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          throw createAbortError("Snapshot decompression aborted");
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      // Phase 1: Wait for worker "ready" handshake BEFORE transferring buffer
+      await new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(createAbortError("Snapshot decompression aborted"));
+          return;
+        }
+        activeReject = reject;
+        const finish = (fn, val) => {
+          if (activeTimer !== null) {
+            clearTimeout(activeTimer);
+            activeTimer = null;
+          }
+          activeReject = null;
+          fn(val);
+        };
+        activeTimer = setTimeout(() => {
+          finish(reject, new Error("Zstd worker ready handshake timed out"));
+        }, 5000);
+        worker.onmessage = (ev) => {
+          if (ev.data?.type === "ready") {
+            finish(resolve);
+          }
+        };
+        worker.onerror = (ev) => {
+          finish(reject, new Error(ev?.message || "Zstd worker failed to load"));
+        };
+        worker.onmessageerror = () => {
+          finish(reject, new Error("Zstd worker message deserialization error"));
+        };
+      });
+
+      if (signal?.aborted) {
+        throw createAbortError("Snapshot decompression aborted");
+      }
+
+      // Phase 2: Transfer owned buffer for off-main-thread decompression + SHA-256
+      const id = zstdWorkerReqId++;
+      const owned =
+        fallbackBytes.byteOffset === 0 && fallbackBytes.byteLength === fallbackBytes.buffer.byteLength
+          ? fallbackBytes
+          : fallbackBytes.slice();
+      const transferBuf = owned.buffer;
+      const ownedLen = owned.byteLength;
+
+      const workerRes = await new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(createAbortError("Snapshot decompression aborted"));
+          return;
+        }
+        activeReject = reject;
+        const finish = (fn, val) => {
+          if (activeTimer !== null) {
+            clearTimeout(activeTimer);
+            activeTimer = null;
+          }
+          activeReject = null;
+          fn(val);
+        };
+        activeTimer = setTimeout(() => {
+          finish(reject, new Error("Zstd worker decompression timed out (30s)"));
+        }, 30000);
+        worker.onmessage = (ev) => {
+          const m = ev.data;
+          if (!m || m.id !== id) return;
+          if (m.ok && m.buffer) {
+            const rawSha256 =
+              typeof m.rawSha256 === "string"
+                ? m.rawSha256
+                : typeof m.sha256 === "string"
+                  ? m.sha256
+                  : null;
+            const compressedSha256 =
+              typeof m.compressedSha256 === "string" ? m.compressedSha256 : null;
+            finish(resolve, {
+              bytes: new Uint8Array(m.buffer),
+              sha256: rawSha256,
+              rawSha256,
+              compressedSha256,
+            });
+          } else {
+            if (m.buffer instanceof ArrayBuffer && m.buffer.byteLength > 0) {
+              fallbackBytes = new Uint8Array(
+                m.buffer,
+                m.byteOffset || 0,
+                m.byteLength ?? m.buffer.byteLength
+              );
+            }
+            const err = new Error(m.error || "Zstd worker decompression failed");
+            if (m.integrityError) err.integrityError = true;
+            finish(reject, err);
+          }
+        };
+        worker.onerror = (ev) => {
+          finish(reject, new Error(ev?.message || "Zstd worker runtime error"));
+        };
+        worker.onmessageerror = () => {
+          finish(reject, new Error("Zstd worker response deserialization error"));
+        };
+        worker.postMessage(
+          {
+            id,
+            buffer: transferBuf,
+            byteOffset: 0,
+            byteLength: ownedLen,
+            expectedCompressedSha256: normExpCompressed,
+          },
+          [transferBuf]
+        );
+      });
+
+      if (normExpCompressed) {
+        if (!workerRes.compressedSha256) {
+          const err = new Error("Worker did not compute compressed snapshot SHA-256");
+          err.integrityError = true;
+          throw err;
+        }
+        if (workerRes.compressedSha256.toLowerCase() !== normExpCompressed) {
+          const err = new Error(
+            `Compressed snapshot SHA-256 mismatch (got ${workerRes.compressedSha256.slice(0, 12)}..., expected ${normExpCompressed.slice(0, 12)}...)`
+          );
+          err.integrityError = true;
+          throw err;
+        }
+      }
+
+      let rawSha256 = workerRes.rawSha256;
+      if (normExpRaw) {
+        if (!rawSha256) {
+          rawSha256 = await sha256Hex(workerRes.bytes);
+        }
+        if (rawSha256.toLowerCase() !== normExpRaw) {
+          const err = new Error(
+            `Decompressed snapshot SHA-256 mismatch (got ${rawSha256.slice(0, 12)}..., expected ${normExpRaw.slice(0, 12)}...)`
+          );
+          err.integrityError = true;
+          throw err;
+        }
+      }
+
+      return {
+        bytes: workerRes.bytes,
+        sha256: rawSha256,
+        rawSha256,
+        compressedSha256: workerRes.compressedSha256,
+      };
+    } catch (workerErr) {
+      if (workerErr?.name === "AbortError" || signal?.aborted) {
+        throw workerErr?.name === "AbortError" ? workerErr : createAbortError("Snapshot decompression aborted");
+      }
+      if (workerErr?.integrityError) {
+        throw workerErr;
+      }
+      if (!fallbackBytes || fallbackBytes.byteLength === 0) {
+        throw workerErr;
+      }
+    } finally {
+      if (activeTimer !== null) {
+        clearTimeout(activeTimer);
+        activeTimer = null;
+      }
+      activeReject = null;
+      signal?.removeEventListener("abort", onAbort);
+      if (worker) {
+        try { worker.terminate(); } catch {}
+        worker = null;
+      }
+    }
+  }
+
+  if (signal?.aborted) {
+    throw createAbortError("Snapshot decompression aborted");
+  }
+  if (!fallbackBytes || fallbackBytes.byteLength === 0) {
+    throw new Error("Zstd snapshot buffer is empty or detached");
+  }
+
+  const compressedSha256 = await sha256Hex(fallbackBytes);
+  if (signal?.aborted) {
+    throw createAbortError("Snapshot decompression aborted");
+  }
+  if (normExpCompressed && compressedSha256 !== normExpCompressed) {
+    throw new Error(
+      `Compressed snapshot SHA-256 mismatch (got ${compressedSha256.slice(0, 12)}..., expected ${normExpCompressed.slice(0, 12)}...)`
+    );
+  }
+
+  const { decompress } = await import("./vendor/fzstd.mjs");
+  if (signal?.aborted) {
+    throw createAbortError("Snapshot decompression aborted");
+  }
+  const outBytes = decompress(fallbackBytes);
+  const rawSha256 = await sha256Hex(outBytes);
+  if (signal?.aborted) {
+    throw createAbortError("Snapshot decompression aborted");
+  }
+  if (normExpRaw && rawSha256 !== normExpRaw) {
+    throw new Error(
+      `Decompressed snapshot SHA-256 mismatch (got ${rawSha256.slice(0, 12)}..., expected ${normExpRaw.slice(0, 12)}...)`
+    );
+  }
+
+  return { bytes: outBytes, sha256: rawSha256, rawSha256, compressedSha256 };
+}
 
 function openSessionDb() {
   return new Promise((resolve, reject) => {
@@ -128,27 +534,44 @@ export function resetNetMacToDefault() {
 
 export async function fetchPrebootSnapshotBytes(preboot, onProgress = null) {
   if (!preboot?.url) throw new Error("Missing preboot URL");
+  const expectedSha = normalizeSha256Hex(preboot?.sha256);
+  if (!expectedSha) {
+    throw new Error("Missing or invalid preboot snapshot SHA-256");
+  }
   const url = preboot.url;
+  const expectedBytes =
+    typeof preboot.bytes === "number" && preboot.bytes > 0 ? preboot.bytes : null;
+  let evictedStaleHit = false;
 
   if (typeof caches !== "undefined") {
     try {
       const cache = await caches.open(PREBOOT_CACHE_NAME);
       const hit = await cache.match(url);
       if (hit && hit.ok) {
-        onProgress?.({ cached: true, loaded: preboot.bytes || 0, total: preboot.bytes || 0 });
         const bytes = new Uint8Array(await hit.arrayBuffer());
-        if (!preboot.bytes || bytes.byteLength === preboot.bytes) {
-          return { bytes, cached: true };
+        const sizeOk = expectedBytes === null || bytes.byteLength === expectedBytes;
+        const actualSha = sizeOk ? await sha256Hex(bytes) : "";
+        if (sizeOk && actualSha === expectedSha) {
+          onProgress?.({
+            cached: true,
+            loaded: bytes.byteLength,
+            total: expectedBytes || bytes.byteLength,
+          });
+          return { bytes, cached: true, sha256: actualSha };
         }
         await cache.delete(url).catch(() => {});
+        evictedStaleHit = true;
       }
     } catch {}
   }
 
-  const res = await fetch(url, { mode: "cors", cache: "force-cache" });
+  const res = await fetch(url, {
+    mode: "cors",
+    cache: evictedStaleHit ? "no-store" : "force-cache",
+  });
   if (!res.ok) throw new Error(`Preboot snapshot HTTP ${res.status}`);
 
-  const total = Number(res.headers.get("content-length")) || preboot.bytes || 0;
+  const total = Number(res.headers.get("content-length")) || expectedBytes || 0;
   let bytes;
   if (res.body && typeof res.body.getReader === "function") {
     const reader = res.body.getReader();
@@ -174,6 +597,21 @@ export async function fetchPrebootSnapshotBytes(preboot, onProgress = null) {
     onProgress?.({ cached: false, loaded: bytes.byteLength, total: bytes.byteLength });
   }
 
+  if (expectedBytes !== null && bytes.byteLength !== expectedBytes) {
+    await evictPrebootCache(url);
+    throw new Error(
+      `Preboot snapshot byte length mismatch (got ${bytes.byteLength}, expected ${expectedBytes})`
+    );
+  }
+
+  const actualSha = await sha256Hex(bytes);
+  if (actualSha !== expectedSha) {
+    await evictPrebootCache(url);
+    throw new Error(
+      `Preboot snapshot SHA-256 mismatch (got ${actualSha.slice(0, 12)}..., expected ${expectedSha.slice(0, 12)}...)`
+    );
+  }
+
   if (typeof caches !== "undefined") {
     try {
       const cache = await caches.open(PREBOOT_CACHE_NAME);
@@ -185,13 +623,16 @@ export async function fetchPrebootSnapshotBytes(preboot, onProgress = null) {
         url,
         new Response(bytes, {
           status: 200,
-          headers: { "Content-Type": "application/octet-stream", "Cache-Control": "public, max-age=31536000, immutable" },
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "Cache-Control": "public, max-age=31536000, immutable",
+          },
         })
       );
     } catch {}
   }
 
-  return { bytes, cached: false };
+  return { bytes, cached: false, sha256: actualSha };
 }
 
 export async function evictPrebootCache(url = null) {
@@ -238,11 +679,119 @@ export function consumeFreshBootOnce() {
   return false;
 }
 
-export function getPinnedManifest() {
+function isLoopbackOriginHost(hostname) {
+  const h = String(hostname || "").toLowerCase();
+  return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+}
+
+/**
+ * Validate that every non-empty URL in a manifest uses https: (or http: only
+ * for loopback origins explicitly present in allowedOrigins) and has an origin
+ * present in allowedOrigins.
+ */
+export function validateManifestOrigins(manifest, allowedOrigins) {
+  if (!manifest || typeof manifest !== "object") {
+    return { ok: false, error: "Invalid manifest object" };
+  }
+  const rawAllowed = Array.isArray(allowedOrigins)
+    ? allowedOrigins
+    : allowedOrigins instanceof Set
+      ? Array.from(allowedOrigins)
+      : typeof allowedOrigins === "string"
+        ? [allowedOrigins]
+        : [];
+  const allowedSet = new Set();
+  for (const item of rawAllowed) {
+    if (typeof item !== "string" || !item.trim()) continue;
+    try {
+      const parsedOrigin = new URL(item.trim());
+      if (parsedOrigin.protocol === "https:") {
+        allowedSet.add(parsedOrigin.origin);
+      } else if (parsedOrigin.protocol === "http:" && isLoopbackOriginHost(parsedOrigin.hostname)) {
+        allowedSet.add(parsedOrigin.origin);
+      }
+    } catch {}
+  }
+  if (allowedSet.size === 0) {
+    return { ok: false, error: "No valid allowed manifest origins configured" };
+  }
+
+  const urlsToCheck = [
+    ["images.debian.url", manifest.images?.debian?.url],
+    ["images.runtime.url", manifest.images?.runtime?.url],
+    ["images.postgres.url", manifest.images?.postgres?.url],
+    ["kernels.smp.url", manifest.kernels?.smp?.url],
+    ["kernels.smp.brUrl", manifest.kernels?.smp?.brUrl],
+    ["kernels.smp.gzUrl", manifest.kernels?.smp?.gzUrl],
+    ["kernels.up.url", manifest.kernels?.up?.url],
+    ["kernels.up.brUrl", manifest.kernels?.up?.brUrl],
+    ["kernels.up.gzUrl", manifest.kernels?.up?.gzUrl],
+    ["preboot.url", manifest.preboot?.url],
+    ["preboot.rawUrl", manifest.preboot?.rawUrl],
+    ["preboot.brUrl", manifest.preboot?.brUrl],
+  ];
+
+  const locOrigin =
+    typeof globalThis.location?.origin === "string" && globalThis.location.origin !== "null"
+      ? globalThis.location.origin
+      : null;
+
+  for (const [field, raw] of urlsToCheck) {
+    if (raw === undefined || raw === null || raw === "") continue;
+    if (typeof raw !== "string") {
+      return { ok: false, error: `Manifest field ${field} must be a URL string` };
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    let parsed;
+    try {
+      if (trimmed.startsWith("/") && !trimmed.startsWith("//") && locOrigin) {
+        parsed = new URL(trimmed, locOrigin);
+      } else {
+        parsed = new URL(trimmed);
+      }
+    } catch {
+      return { ok: false, error: `Manifest field ${field} is not a valid URL` };
+    }
+    if (parsed.username || parsed.password) {
+      return { ok: false, error: `Manifest field ${field} must not contain credentials` };
+    }
+    const protocolOk =
+      parsed.protocol === "https:" ||
+      (parsed.protocol === "http:" && isLoopbackOriginHost(parsed.hostname));
+    if (!protocolOk) {
+      return { ok: false, error: `Manifest field ${field} uses disallowed scheme (${parsed.protocol})` };
+    }
+    if (!allowedSet.has(parsed.origin)) {
+      return {
+        ok: false,
+        error: `Manifest field ${field} origin ${parsed.origin} is not allowed`,
+      };
+    }
+  }
+
+  return { ok: true };
+}
+
+export function getPinnedManifest({ allowedOrigins = null } = {}) {
   try {
     const raw = localStorage.getItem(LS_PINNED_MANIFEST);
-    return raw ? JSON.parse(raw) : null;
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") {
+      localStorage.removeItem(LS_PINNED_MANIFEST);
+      return null;
+    }
+    if (allowedOrigins) {
+      const check = validateManifestOrigins(parsed, allowedOrigins);
+      if (!check.ok) {
+        localStorage.removeItem(LS_PINNED_MANIFEST);
+        return null;
+      }
+    }
+    return parsed;
   } catch {
+    try { localStorage.removeItem(LS_PINNED_MANIFEST); } catch {}
     return null;
   }
 }
@@ -268,8 +817,15 @@ export function buildFallbackManifest(cfg) {
   };
 }
 
-export async function fetchImageManifest(manifestUrl, timeoutMs = 4500) {
+export async function fetchImageManifest(manifestUrl, timeoutMs = 4500, { allowedOrigins = null } = {}) {
   if (!manifestUrl) return null;
+  if (allowedOrigins) {
+    const urlCheck = validateManifestOrigins(
+      { images: { debian: { url: manifestUrl } } },
+      allowedOrigins
+    );
+    if (!urlCheck.ok) return null;
+  }
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
@@ -278,6 +834,10 @@ export async function fetchImageManifest(manifestUrl, timeoutMs = 4500) {
     const data = await res.json();
     if (!data?.version || !data?.images?.debian?.url || !data?.images?.runtime?.url) {
       return null;
+    }
+    if (allowedOrigins) {
+      const check = validateManifestOrigins(data, allowedOrigins);
+      if (!check.ok) return null;
     }
     return data;
   } catch {
