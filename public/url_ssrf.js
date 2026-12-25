@@ -1,8 +1,7 @@
 // ============================================================================
 // Canonical SSRF, IPv4/IPv6, Hostname, and Path Traversal Validators
 // ============================================================================
-// Shared across AI provider endpoints, AF_VSOCK 4099 LLM bridge, external
-// HTTPS notebook URL imports, and Wisp gateway validation.
+// Shared across external HTTPS notebook URL imports and Wisp gateway validation.
 
 export const BLOCKED_METADATA_HOSTS = Object.freeze([
   "metadata.google.internal",
@@ -269,7 +268,7 @@ export function isPrivateOrReservedIpv4(a, b, c, d) {
  * Checks whether a hostname targets cloud metadata, link-local, unspecified,
  * NAT64 local-use, Teredo, ORCHID, zone-ID IPv6, malformed IPv6, or reserved
  * embedded-IPv4 destinations. Returns an error message string when blocked,
- * or null when permitted for LLM/Wisp endpoint checks.
+ * or null when permitted for Wisp or external endpoint checks.
  */
 export function checkBlockedHost(hostname) {
   const lower = String(hostname || "").trim().toLowerCase();

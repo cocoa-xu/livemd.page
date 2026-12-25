@@ -5,22 +5,6 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>livemd.page | Terms and Privacy</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-  <script>
-    (function () {
-      try {
-        var saved = localStorage.getItem("livemd_theme");
-        if (saved === "dark" || saved === "light") {
-          document.documentElement.setAttribute("data-theme", saved);
-          return;
-        }
-      } catch (e) {}
-      if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
-        document.documentElement.setAttribute("data-theme", "dark");
-      } else {
-        document.documentElement.setAttribute("data-theme", "light");
-      }
-    })();
-  </script>
   <style>
     :root {
       color-scheme: light;
@@ -35,19 +19,6 @@
       --shadow: 0 20px 50px rgba(15, 23, 42, 0.12), 0 4px 14px rgba(15, 23, 42, 0.06);
       --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Inter, Roboto, sans-serif;
       --mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    }
-
-    :root[data-theme="dark"] {
-      color-scheme: dark;
-      --bg: #0b0f19;
-      --card: #111827;
-      --border: rgba(255, 255, 255, 0.12);
-      --text: #f1f5f9;
-      --text-dim: #cbd5e1;
-      --text-muted: #94a3b8;
-      --accent: #818cf8;
-      --code-bg: #0f172a;
-      --shadow: 0 24px 60px rgba(0, 0, 0, 0.55), 0 4px 16px rgba(0, 0, 0, 0.32);
     }
 
     * { box-sizing: border-box; }
@@ -246,8 +217,8 @@
       </section>
 
       <section>
-        <h2>2. Optional Network, Collaboration, and AI Endpoints</h2>
-        <p>You may optionally connect to the Wisp WebSocket network gateway for outbound package installs (such as <code>Mix.install</code> or Python <code>uv</code>), the WebRTC signaling worker for peer-to-peer Live Share rooms on <code>live.livemd.page</code> (where the room secret stays inside the URL <code>#key=</code> fragment), or your own bring-your-own-key (BYOK) AI provider endpoint called directly from your browser. AI API keys are kept only in host browser storage and are never written to OPFS or sent to <code>livemd.page</code> servers.</p>
+        <h2>2. Optional Network and Collaboration Endpoints</h2>
+        <p>You may optionally connect to the Wisp WebSocket network gateway for outbound package installs (such as <code>Mix.install</code> or Python <code>uv</code>) or the WebRTC signaling worker for peer-to-peer Live Share rooms on <code>live.livemd.page</code> (where the room secret stays inside the URL <code>#key=</code> fragment).</p>
       </section>
 
       <section>

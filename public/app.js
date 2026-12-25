@@ -8,7 +8,7 @@
 //   - 3-tier preboot snapshot pipeline (Warm OPFS -> Native Stream -> zstd Worker)
 //   - Preboot entropy and Livebook secret_key_base rotation before mount
 //   - Symlink-contained atomic POSIX sh file ops and external import gate
-//   - Hardened P2P WebRTC sharing, BYOK AI Assistant, PG 17, and local mounts
+//   - Hardened P2P WebRTC sharing, PG 17, and local mounts
 // ============================================================================
 import { checkSupport, createKernel, encodeSnapshot, resetDataDisk } from "/unkernel/dist/web.mjs";
 import { RUNTIME_CONFIG } from "/config.js";
@@ -127,19 +127,6 @@ const ICON_DEFS = {
       ],
     ],
   },
-  sun: {
-    size: 14,
-    shapes: [
-      ["circle", { cx: "12", cy: "12", r: "4" }],
-      ["path", { d: "M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41" }],
-    ],
-  },
-  moon: {
-    size: 14,
-    shapes: [
-      ["path", { d: "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" }],
-    ],
-  },
   copy: {
     size: 13,
     shapes: [
@@ -173,14 +160,6 @@ const ICON_DEFS = {
     size: 13,
     shapes: [
       ["polygon", { points: "5 3 19 12 5 21 5 3" }],
-    ],
-  },
-  ai: {
-    size: 14,
-    shapes: [
-      ["path", { d: "M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" }],
-      ["path", { d: "M19 3v4" }],
-      ["path", { d: "M17 5h4" }],
     ],
   },
   shareLock: {
@@ -263,17 +242,6 @@ function getExportImportMod() {
     });
   }
   return exportImportModPromise;
-}
-
-let aiAssistantModPromise = null;
-function getAiAssistantMod() {
-  if (!aiAssistantModPromise) {
-    aiAssistantModPromise = import("/ai_assistant.js").catch((err) => {
-      aiAssistantModPromise = null;
-      throw err;
-    });
-  }
-  return aiAssistantModPromise;
 }
 
 let qrSvgModPromise = null;
@@ -454,8 +422,7 @@ function hasUntrustedExternalLaunchParams() {
 }
 
 // Actively purge any legacy persisted AI API keys at startup
-try { sessionStorage.removeItem("livemd_ai_keys_v1"); } catch {}
-try { localStorage.removeItem("livemd_ai_keys_v1"); } catch {}
+try { localStorage.removeItem("livemd_ai_keys_v1"); sessionStorage.removeItem("livemd_ai_keys_v1"); } catch {}
 
 const isDedicatedSandbox = detectSandboxOrigin(
   RUNTIME_CONFIG,
@@ -480,7 +447,7 @@ const trustStore = createTrustStore({
   primaryOrigin: configuredPrimaryOrigin,
 });
 
-// Lock persistent storage, API keys, and local folder mount BEFORE confirmation or VM boot
+// Lock persistent storage and local folder mount BEFORE confirmation or VM boot
 // whenever an untrusted external launch parameter (?url=, ?repo=, #notebook=, #repro=) is present.
 if (hasUntrustedExternalLaunchParams()) {
   trustStore.markUntrustedImport("External URL, repository, or shared notebook link");
@@ -628,8 +595,6 @@ let lastSeenHostBridgeId = "";
 let activeVmHasPostgresSlot = false;
 let opfsDataMounted = false;
 let pkgProxyHandle = null;
-let aiAssistant = null;
-let aiAssistantInitPromise = null;
 let guestPkgRelayReady = false;
 let secondaryPreloadStarted = false;
 let prefetchedSupportPromise = null;
@@ -669,7 +634,6 @@ let configuredDriveGiB = Math.max(8, Math.min(32, Number(readSafePref("livemd_dr
 let configuredWispUrl = resolveInitialWispUrl();
 let configuredMac = trustStore.isSandboxOrigin ? "02:4c:69:76:65:01" : getOrCreateNetMac();
 let livebookTransport = readSafePref("livemd_transport") || "websocket";
-let currentTheme = readSafePref("livemd_theme") || "light";
 let browserStorageSummary = "Checking browser storage...";
 
 let activeManifest = buildFallbackManifest(RUNTIME_CONFIG);
@@ -718,33 +682,7 @@ let activeTermTabId = null;
 let termTabSeq = 0;
 const peerPtyProcs = new Set();
 
-function getXtermTheme(theme) {
-  if (theme === "dark") {
-    return {
-      background: "#111827",
-      foreground: "#e2e8f0",
-      cursor: "#818cf8",
-      cursorAccent: "#111827",
-      selectionBackground: "rgba(129, 140, 248, 0.34)",
-      selectionInactiveBackground: "rgba(129, 140, 248, 0.18)",
-      black: "#1e293b",
-      red: "#f87171",
-      green: "#4ade80",
-      yellow: "#facc15",
-      blue: "#60a5fa",
-      magenta: "#c084fc",
-      cyan: "#22d3ee",
-      white: "#cbd5e1",
-      brightBlack: "#64748b",
-      brightRed: "#fca5a5",
-      brightGreen: "#86efac",
-      brightYellow: "#fde047",
-      brightBlue: "#93c5fd",
-      brightMagenta: "#d8b4fe",
-      brightCyan: "#67e8f9",
-      brightWhite: "#f8fafc",
-    };
-  }
+function getXtermTheme() {
   return {
     background: "#ffffff",
     foreground: "#1e293b",
@@ -1479,19 +1417,6 @@ function showToast(title, desc, { accent = false, durationMs = 4500, actions = [
   stack.appendChild(card);
   if (durationMs > 0) setTimeout(() => card.remove(), durationMs);
   return card;
-}
-
-function applyTheme(theme) {
-  currentTheme = theme === "dark" ? "dark" : "light";
-  document.documentElement.dataset.theme = currentTheme;
-  writeSafePref("livemd_theme", currentTheme);
-  setIcon($("btn-theme"), currentTheme === "dark" ? "sun" : "moon");
-  const xTheme = getXtermTheme(currentTheme);
-  for (const t of termTabs) {
-    if (t.xterm) t.xterm.options.theme = xTheme;
-  }
-  const aiRoot = $("ai-mount")?.querySelector(".lm-ai-root");
-  if (aiRoot) aiRoot.setAttribute("data-theme", currentTheme);
 }
 
 // ---------- Untrusted External Import Confirmation Gate ----------
@@ -4248,7 +4173,6 @@ async function tryPublicPrebootRestore(manifest) {
     inspectAndSyncTempStorageBanner(vm);
 
     attachHostPkgProxy(vm);
-    aiAssistant?.syncVmBridge?.();
 
     if (!postSetup.welcomeExists) {
       await hostWriteFileBytes(WELCOME_PATH, new TextEncoder().encode(WELCOME_LIVEMD), {
@@ -4301,7 +4225,6 @@ async function tryPublicPrebootRestore(manifest) {
     const staleVm = vm;
     vm = null;
     vmReady = false;
-    aiAssistant?.syncVmBridge?.();
     hostBridge?.destroy?.();
     hostBridge = null;
     const stoppedCleanly = await waitForVmStopBounded(staleVm, 5000);
@@ -4425,7 +4348,6 @@ async function startAsHost({ fresh = false } = {}) {
         await hostRefreshDriveStats();
         attachHostPkgProxy(vm);
         void checkGuestPkgRelayAvailable(vm);
-        aiAssistant?.syncVmBridge?.();
 
         await registerHostBridge(vm);
         try {
@@ -4622,7 +4544,6 @@ async function startAsHost({ fresh = false } = {}) {
 
   attachHostPkgProxy(vm);
   await checkGuestPkgRelayAvailable(vm);
-  aiAssistant?.syncVmBridge?.();
 
   // Seed welcome.livemd ONCE if not present on the user's personal drive
   if (!mntStdout.includes("WELCOME_EXISTS=1")) {
@@ -4635,7 +4556,7 @@ async function startAsHost({ fresh = false } = {}) {
   await registerHostBridge(vm);
 
   // Start Livebook daemonized via setsid with fresh LIVEBOOK_SECRET_KEY_BASE
-  setBootHeadline("Starting Livebook v0.19.12 (OTP 29, Elixir 1.20)...");
+  setBootHeadline("Starting Livebook v0.19.13 (OTP 29, Elixir 1.20)...");
   const tLb = performance.now();
   await vm.exec("sh", ["-c", buildLivebookStartCmd()], { user: "root" });
 
@@ -4754,7 +4675,6 @@ async function teardownHostVmForHandoff() {
   vmReady = false;
   livebookReady = false;
   pgRunning = false;
-  aiAssistant?.syncVmBridge?.();
 
   const stopSettled = await waitForVmStopBounded(oldVm, 15000);
   if (!stopSettled) {
@@ -5114,7 +5034,6 @@ window.addEventListener("pagehide", (ev) => {
       vm = null;
       vmReady = false;
       livebookReady = false;
-      aiAssistant?.syncVmBridge?.();
       try { stale?.stop?.(); } catch {}
       releaseSwOpfsOwner();
       if (releaseHostLock) {
@@ -5205,7 +5124,6 @@ async function suspendSession() {
     livebookReady = false;
     pgRunning = false;
     vmSuspended = true;
-    aiAssistant?.syncVmBridge?.();
     cluster?.postMessage({ type: "HOST_SUSPENDED", tabId });
 
     setTopStatus("ready", "Suspended");
@@ -5269,7 +5187,6 @@ async function rebootVm() {
   vmReady = false;
   livebookReady = false;
   pgRunning = false;
-  aiAssistant?.syncVmBridge?.();
   await waitForVmStopBounded(oldVm, 15000);
   $("boot-screen").style.display = "flex";
   $("iframe-host").style.display = "none";
@@ -5647,7 +5564,6 @@ async function wipePersonalDriveCompletely() {
   vmReady = false;
   livebookReady = false;
   pgRunning = false;
-  aiAssistant?.syncVmBridge?.();
   await waitForVmStopBounded(oldVm, 15000);
   try {
     await resetDataDisk({ name: "livemd_drive", backend: "opfs" });
@@ -6606,7 +6522,7 @@ async function createTerminalTab(kind = "bash") {
     cursorBlink: true,
     scrollback: 2000,
     allowTransparency: false,
-    theme: getXtermTheme(currentTheme),
+    theme: getXtermTheme(),
   });
   const fitAddon = new window.FitAddon.FitAddon();
   term.loadAddon(fitAddon);
@@ -6949,7 +6865,6 @@ async function startLiveSharing() {
       onServerDown: ensureLivebookRunning,
       onStateChange: (st) => {
         p2pHostState = st;
-        aiAssistant?.syncVmBridge?.();
         renderShareModalState();
       },
       onJoinRequest: ({ name, approve, decline }) => {
@@ -6986,8 +6901,6 @@ async function startLiveSharing() {
     });
 
     p2pHostState = await p2pHost.start();
-    // Immediately disable :4099 AI bridge while P2P sharing is active
-    aiAssistant?.syncVmBridge?.();
     startShareStatsPolling();
     renderShareModalState();
     showToast("Live sharing active", "Copy the invite link or scan the QR code to collaborate peer-to-peer.", {
@@ -6999,7 +6912,6 @@ async function startLiveSharing() {
     p2pHost?.stop();
     p2pHost = null;
     p2pHostState = null;
-    aiAssistant?.syncVmBridge?.();
     $("share-modal-msg").textContent = err?.message || String(err);
   } finally {
     btn.disabled = false;
@@ -7013,7 +6925,6 @@ function stopLiveSharing(silent = false) {
   p2pHost.stop();
   p2pHost = null;
   p2pHostState = null;
-  aiAssistant?.syncVmBridge?.();
   renderShareModalState();
   if (!silent) {
     showToast("Sharing stopped", "All P2P guest connections were closed.");
@@ -7025,7 +6936,6 @@ function startAsP2pGuest() {
   $("btn-open-url").hidden = true;
   $("btn-badge").hidden = true;
   $("btn-share").hidden = true;
-  $("btn-ai").hidden = true;
   $("btn-files").hidden = true;
   $("btn-terminal").hidden = true;
   $("btn-settings").hidden = true;
@@ -7173,50 +7083,12 @@ async function updateBadgeGenerator() {
   $("badge-preview-link").href = direct;
 }
 
-// ---------- Lazy BYOK AI Assistant Mount (Forced Local Mount Deny) ----------
-function callAiHostRpc(op, args = {}, transfer = []) {
-  return callHostRpc(
-    op,
-    { ...args, allowLocalMount: false, denyLivebookData: true },
-    transfer
-  );
-}
-
-async function ensureAiAssistantMounted() {
-  if (aiAssistant) return aiAssistant;
-  if (aiAssistantInitPromise) return aiAssistantInitPromise;
-  aiAssistantInitPromise = (async () => {
-    const { createAiAssistant } = await getAiAssistantMod();
-    aiAssistant = createAiAssistant({
-      containerEl: $("ai-mount"),
-      callHostRpc: callAiHostRpc,
-      onOpenNotebook: (p) => {
-        mountLivebookRoute(`/open?path=${encodeURIComponent(p)}`);
-        closeSideDrawers();
-      },
-      getTheme: () => currentTheme,
-      getVm: () => (tabRole === "host" ? vm : null),
-      showToast: (msg) => showToast("AI Assistant", String(msg || ""), { durationMs: 3500 }),
-      trustStore,
-      isSharingActive: () => Boolean(p2pHostState?.active || p2pHost?.isActive?.()),
-    });
-    return aiAssistant;
-  })().catch((err) => {
-    aiAssistantInitPromise = null;
-    throw err;
-  });
-  return aiAssistantInitPromise;
-}
-
 function preloadSecondaryModulesInBackground() {
   if (secondaryPreloadStarted) return;
   secondaryPreloadStarted = true;
   const run = () => {
     void getExportImportMod().catch(() => {});
     void getQrSvgMod().catch(() => {});
-    if (tabRole !== "p2p-guest") {
-      void ensureAiAssistantMounted().catch(() => {});
-    }
   };
   if (typeof requestIdleCallback === "function") {
     requestIdleCallback(run, { timeout: 4000 });
@@ -7227,10 +7099,8 @@ function preloadSecondaryModulesInBackground() {
 
 // ---------- Wire All UI Events ----------
 function closeSideDrawers() {
-  $("ai-drawer").hidden = true;
   $("files-drawer").hidden = true;
   $("settings-drawer").hidden = true;
-  $("btn-ai").classList.remove("active");
   $("btn-files").classList.remove("active");
   $("btn-settings").classList.remove("active");
 }
@@ -7261,8 +7131,6 @@ function initUI() {
   setIcon($("ico-open-url"), "open");
   setIcon($("ico-badge"), "badge");
   setIcon($("ico-home"), "home");
-  setIcon($("ico-ai"), "ai");
-  setIcon($("ico-ai-head"), "ai");
   setIcon($("ico-files"), "folder");
   setIcon($("ico-files-head"), "folder");
   setIcon($("ico-terminal"), "terminal");
@@ -7270,7 +7138,6 @@ function initUI() {
   setIcon($("ico-settings-head"), "settings");
   updateShareButtonIcon();
 
-  applyTheme(currentTheme);
   $("inp-wisp").value = configuredWispUrl;
 
   trustStore.subscribe(() => {
@@ -7278,7 +7145,6 @@ function initUI() {
       void unmountLocalFolder(true);
     }
     renderMountModalState();
-    aiAssistant?.syncVmBridge?.();
     if (!trustStore.canUsePersistentStorage()) {
       showTempStorageBanner(trustStore.getSandboxUiCopy().bannerText);
     }
@@ -7288,7 +7154,7 @@ function initUI() {
   }
   renderMountModalState();
 
-  // Custom Light/Dark Dropdowns (P1-4)
+  // Custom Dropdowns (P1-4)
   transportDropdown = createDropdown($("dd-transport"), {
     options: [
       { value: "websocket", label: "WebSocket (RFC 6455)", sub: "Fastest direct LiveView stream" },
@@ -7355,22 +7221,6 @@ function initUI() {
   $("btn-mount-pick")?.addEventListener("click", () => void pickAndMountLocalFolder());
   $("btn-mount-unmount")?.addEventListener("click", () => void unmountLocalFolder(false));
 
-  // Lazy-loaded BYOK AI Notebook Assistant (P1-7)
-  const toggleAi = () => {
-    if (tabRole === "p2p-guest") return;
-    const opening = $("ai-drawer").hidden;
-    closeSideDrawers();
-    if (opening) {
-      $("ai-drawer").hidden = false;
-      $("btn-ai").classList.add("active");
-      void ensureAiAssistantMounted().catch((err) => {
-        showToast("AI Assistant unavailable", err?.message || String(err), { durationMs: 5000 });
-      });
-    }
-  };
-  $("btn-ai").addEventListener("click", toggleAi);
-  $("btn-ai-close").addEventListener("click", closeSideDrawers);
-
   // PostgreSQL 17 buttons (P1-6)
   $("btn-pg-toggle")?.addEventListener("click", () => void togglePostgres());
   $("btn-pg-snippet")?.addEventListener("click", async () => {
@@ -7419,7 +7269,6 @@ function initUI() {
     if (e.target === $("modal-backup")) $("modal-backup").hidden = true;
   });
 
-  $("btn-theme").addEventListener("click", () => applyTheme(currentTheme === "dark" ? "light" : "dark"));
   $("btn-lb-home").addEventListener("click", () => {
     if (livebookReady) mountLivebookRoute(tabRole === "p2p-guest" ? guestHomeRoute : "/");
   });
@@ -7861,12 +7710,6 @@ function initUI() {
       if (tabRole === "p2p-guest") return;
       e.preventDefault();
       toggleFiles();
-      return;
-    }
-    if (mod && e.shiftKey && !e.altKey && k === "i") {
-      if (tabRole === "p2p-guest") return;
-      e.preventDefault();
-      toggleAi();
       return;
     }
     if (mod && !e.shiftKey && !e.altKey && e.key === ",") {

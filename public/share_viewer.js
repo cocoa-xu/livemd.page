@@ -9,8 +9,6 @@ import { ROOM_ID_RE, randomNonceHex } from "./collab/p2p_mux.js";
 
 const SECRET_STORAGE_PREFIX = "livemd_share_key_";
 const DISPLAY_NAME_KEY = "livemd_display_name";
-const THEME_KEY = "livemd_theme";
-const SVG_NS = "http://www.w3.org/2000/svg";
 const REDUNDANT_TITLE_PREFIX_RE = /^livemd\.page(?:\s*[|\u00b7:\-\u2013\u2014]\s*|\s+|$)/i;
 
 export function sanitizeGuestTitle(rawTitle) {
@@ -35,51 +33,6 @@ export function clearShareSecretStorage(roomId, storage = null) {
   try {
     store.removeItem(`${SECRET_STORAGE_PREFIX}${roomId}`);
   } catch {}
-}
-
-function createSvgElement(doc, tag, attrs = {}) {
-  const el = doc.createElementNS(SVG_NS, tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    el.setAttribute(k, String(v));
-  }
-  return el;
-}
-
-function createThemeIconSvg(isDark, doc = document) {
-  const svg = createSvgElement(doc, "svg", {
-    width: 14,
-    height: 14,
-    viewBox: "0 0 24 24",
-    fill: "none",
-    stroke: "currentColor",
-    "stroke-width": 2,
-    "stroke-linecap": "round",
-    "stroke-linejoin": "round",
-    "aria-hidden": "true",
-  });
-  if (isDark) {
-    svg.appendChild(createSvgElement(doc, "circle", { cx: 12, cy: 12, r: 5 }));
-    const rays = [
-      [12, 1, 12, 3],
-      [12, 21, 12, 23],
-      [4.22, 4.22, 5.64, 5.64],
-      [18.36, 18.36, 19.78, 19.78],
-      [1, 12, 3, 12],
-      [21, 12, 23, 12],
-      [4.22, 19.78, 5.64, 18.36],
-      [18.36, 5.64, 19.78, 4.22],
-    ];
-    for (const [x1, y1, x2, y2] of rays) {
-      svg.appendChild(createSvgElement(doc, "line", { x1, y1, x2, y2 }));
-    }
-  } else {
-    svg.appendChild(
-      createSvgElement(doc, "path", {
-        d: "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z",
-      })
-    );
-  }
-  return svg;
 }
 
 function isLocalHost(host) {
@@ -215,7 +168,6 @@ function bootShareViewerPage() {
   const btnHome = $("btn-home");
   const btnReload = $("btn-reload");
   const btnLeave = $("btn-leave");
-  const btnTheme = $("btn-theme");
 
   const gateScreen = $("gate-screen");
   const iframeHost = $("iframe-host");
@@ -237,32 +189,6 @@ function bootShareViewerPage() {
   const btnRetry = $("btn-retry");
   const btnCancel = $("btn-cancel");
   const linkLivemd = $("link-livemd");
-
-  // Theme initialization and toggle (light and dark LiveMD palette)
-  function applyTheme(theme) {
-    const clean = theme === "dark" ? "dark" : "light";
-    document.documentElement.setAttribute("data-theme", clean);
-    if (btnTheme) {
-      btnTheme.replaceChildren(createThemeIconSvg(clean === "dark"));
-    }
-    try { localStorage.setItem(THEME_KEY, clean); } catch {}
-  }
-
-  let initialTheme = "light";
-  try {
-    const saved = localStorage.getItem(THEME_KEY);
-    if (saved === "dark" || saved === "light") {
-      initialTheme = saved;
-    } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
-      initialTheme = "dark";
-    }
-  } catch {}
-  applyTheme(initialTheme);
-
-  btnTheme?.addEventListener("click", () => {
-    const cur = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
-    applyTheme(cur === "dark" ? "light" : "dark");
-  });
 
   function setTopStatus(kind, label) {
     statusDot.classList.remove("ready", "busy", "error");

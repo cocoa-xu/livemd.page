@@ -196,7 +196,6 @@ function matchesStaticShellNormalized(rawPathname) {
     pathname === "/index.html" ||
     pathname === "/app.js" ||
     pathname === "/app.css" ||
-    pathname === "/ai_assistant.js" ||
     pathname === "/browser_fs.js" ||
     pathname === "/config.js" ||
     pathname === "/export_import.js" ||

@@ -1,9 +1,8 @@
 // ============================================================================
 // Monotonic Workspace Trust and Sandbox Isolation Store
 // ============================================================================
-// Once sandboxStorageLocked, sessionTaintedByUntrustedImport, or
-// apiKeysLockedByUntrusted is set in a tab, it can never revert back to
-// trusted within the lifetime of the page.
+// Once sandboxStorageLocked or sessionTaintedByUntrustedImport is set in a tab,
+// it can never revert back to trusted within the lifetime of the page.
 
 function normalizeOrigin(raw, fallback = "") {
   if (typeof raw !== "string" || !raw.trim()) return fallback;
@@ -57,7 +56,6 @@ export function createTrustStore({
     isSandboxOrigin: dedicated,
     sandboxStorageLocked: dedicated,
     sessionTaintedByUntrustedImport: dedicated,
-    apiKeysLockedByUntrusted: dedicated,
     untrustedReason: dedicated ? "Isolated sandbox origin" : "",
   };
 
@@ -92,22 +90,12 @@ export function createTrustStore({
     return getState();
   }
 
-  function lockApiKeys(reason = "") {
-    if (state.apiKeysLockedByUntrusted) return getState();
-    state.apiKeysLockedByUntrusted = true;
-    if (reason && !state.untrustedReason) state.untrustedReason = String(reason);
-    emit();
-    return getState();
-  }
-
   function markUntrustedImport(reason = "Untrusted external import") {
     const changed =
       !state.sandboxStorageLocked ||
-      !state.sessionTaintedByUntrustedImport ||
-      !state.apiKeysLockedByUntrusted;
+      !state.sessionTaintedByUntrustedImport;
     state.sandboxStorageLocked = true;
     state.sessionTaintedByUntrustedImport = true;
-    state.apiKeysLockedByUntrusted = true;
     if (reason && !state.untrustedReason) {
       state.untrustedReason = String(reason);
     }
@@ -119,15 +107,6 @@ export function createTrustStore({
     return !dedicated && !state.sandboxStorageLocked && !state.sessionTaintedByUntrustedImport;
   }
 
-  function canUseApiKeys() {
-    return (
-      !dedicated &&
-      !state.sandboxStorageLocked &&
-      !state.sessionTaintedByUntrustedImport &&
-      !state.apiKeysLockedByUntrusted
-    );
-  }
-
   function canMountLocalFolder() {
     return !dedicated && !state.sandboxStorageLocked && !state.sessionTaintedByUntrustedImport;
   }
@@ -136,26 +115,10 @@ export function createTrustStore({
     return !canUsePersistentStorage();
   }
 
-  function isApiKeysLocked() {
-    return !canUseApiKeys();
-  }
-
-  function isLlmProxyDisabled() {
-    return !canUseApiKeys();
-  }
-
-  function getApiKeysLockedErrorMessage() {
-    if (dedicated) {
-      const primaryHost = getOriginHostLabel(normPrimaryOrigin, "livemd.page");
-      return `API keys are disabled in the isolated sandbox origin. Open your workspace on ${primaryHost} to use AI keys.`;
-    }
-    return "API keys are locked after opening an untrusted external notebook or repository. Reload into a clean session before entering AI API keys.";
-  }
-
   function getSandboxUiCopy() {
     if (dedicated) {
       const primaryHost = getOriginHostLabel(normPrimaryOrigin, "livemd.page");
-      const text = `Isolated sandbox origin. Persistent OPFS notebooks, AI API keys, and local folder mounts on ${primaryHost} cannot be accessed.`;
+      const text = `Isolated sandbox origin. Persistent OPFS notebooks and local folder mounts on ${primaryHost} cannot be accessed.`;
       return {
         bannerText: text,
         buttonText: "Open My Workspace",
@@ -163,7 +126,7 @@ export function createTrustStore({
       };
     }
     const text =
-      "Isolated sandbox mode. Persistent OPFS storage, AI API keys, and local folder mounting are locked in this tab after opening external content.";
+      "Isolated sandbox mode. Persistent OPFS storage and local folder mounting are locked in this tab after opening external content.";
     return {
       bannerText: text,
       buttonText: "Reload Clean Workspace",
@@ -187,9 +150,6 @@ export function createTrustStore({
     get sessionTaintedByUntrustedImport() {
       return Boolean(dedicated || state.sessionTaintedByUntrustedImport);
     },
-    get apiKeysLockedByUntrusted() {
-      return Boolean(dedicated || state.apiKeysLockedByUntrusted);
-    },
     get sandboxOrigin() {
       return normSandboxOrigin;
     },
@@ -199,15 +159,10 @@ export function createTrustStore({
     getState,
     lockSandboxStorage,
     taintSession,
-    lockApiKeys,
     markUntrustedImport,
     canUsePersistentStorage,
-    canUseApiKeys,
     canMountLocalFolder,
     isSandboxLocked,
-    isApiKeysLocked,
-    isLlmProxyDisabled,
-    getApiKeysLockedErrorMessage,
     getSandboxUiCopy,
     subscribe,
   });

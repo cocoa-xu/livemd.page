@@ -19,15 +19,11 @@ test("trust store starts clean on primary origin and enforces strict monotonic l
   assert.equal(store.isSandboxOrigin, false);
   assert.equal(store.sandboxStorageLocked, false);
   assert.equal(store.sessionTaintedByUntrustedImport, false);
-  assert.equal(store.apiKeysLockedByUntrusted, false);
   assert.equal(store.sandboxOrigin, "https://sandbox.livemd.page");
   assert.equal(store.primaryOrigin, "https://livemd.page");
   assert.equal(store.canUsePersistentStorage(), true);
-  assert.equal(store.canUseApiKeys(), true);
   assert.equal(store.canMountLocalFolder(), true);
   assert.equal(store.isSandboxLocked(), false);
-  assert.equal(store.isApiKeysLocked(), false);
-  assert.equal(store.isLlmProxyDisabled(), false);
 
   // Attempting to mutate frozen store properties fails
   assert.throws(() => {
@@ -40,28 +36,24 @@ test("trust store starts clean on primary origin and enforces strict monotonic l
     events.push(snap);
   });
 
-  // Locking only API keys leaves storage unlocked, cannot revert
-  store.lockApiKeys("Untrusted key lock");
+  // Locking sandbox storage permanently disables OPFS persistence and local mounts
+  store.lockSandboxStorage("Untrusted lock");
   assert.equal(events.length, 1);
-  assert.equal(store.apiKeysLockedByUntrusted, true);
-  assert.equal(store.canUseApiKeys(), false);
-  assert.equal(store.isApiKeysLocked(), true);
-  assert.equal(store.isLlmProxyDisabled(), true);
-  assert.equal(store.canUsePersistentStorage(), true);
-  assert.equal(store.canMountLocalFolder(), true);
+  assert.equal(store.sandboxStorageLocked, true);
+  assert.equal(store.canUsePersistentStorage(), false);
+  assert.equal(store.canMountLocalFolder(), false);
+  assert.equal(store.isSandboxLocked(), true);
 
-  // Redundant lockApiKeys does not double-fire subscribers
-  store.lockApiKeys("Duplicate");
+  // Redundant lockSandboxStorage does not double-fire subscribers
+  store.lockSandboxStorage("Duplicate");
   assert.equal(events.length, 1);
 
-  // markUntrustedImport locks storage, session taint, and API keys permanently
+  // markUntrustedImport locks storage and session taint permanently
   const lockedState = store.markUntrustedImport("External notebook URL");
   assert.equal(events.length, 2);
   assert.equal(lockedState.sandboxStorageLocked, true);
   assert.equal(lockedState.sessionTaintedByUntrustedImport, true);
-  assert.equal(lockedState.apiKeysLockedByUntrusted, true);
   assert.equal(store.canUsePersistentStorage(), false);
-  assert.equal(store.canUseApiKeys(), false);
   assert.equal(store.canMountLocalFolder(), false);
   assert.equal(store.isSandboxLocked(), true);
 
@@ -77,7 +69,7 @@ test("trust store starts clean on primary origin and enforces strict monotonic l
 
   const copy = store.getSandboxUiCopy();
   assert.match(copy.bannerText, /Isolated sandbox mode/i);
-  assert.match(store.getApiKeysLockedErrorMessage(), /Reload into a clean session/i);
+  assert.equal(/AI API keys/i.test(copy.bannerText), false);
 
   unsub();
 });
@@ -92,13 +84,9 @@ test("dedicated sandbox origin starts permanently locked from creation", () => {
   assert.equal(store.isSandboxOrigin, true);
   assert.equal(store.sandboxStorageLocked, true);
   assert.equal(store.sessionTaintedByUntrustedImport, true);
-  assert.equal(store.apiKeysLockedByUntrusted, true);
   assert.equal(store.canUsePersistentStorage(), false);
-  assert.equal(store.canUseApiKeys(), false);
   assert.equal(store.canMountLocalFolder(), false);
   assert.equal(store.isSandboxLocked(), true);
-  assert.equal(store.isApiKeysLocked(), true);
-  assert.equal(store.isLlmProxyDisabled(), true);
 
   let notified = 0;
   store.subscribe(() => {
@@ -110,7 +98,7 @@ test("dedicated sandbox origin starts permanently locked from creation", () => {
   const copy = store.getSandboxUiCopy();
   assert.match(copy.bannerText, /Isolated sandbox origin/i);
   assert.match(copy.bannerText, /livemd\.page/);
-  assert.match(store.getApiKeysLockedErrorMessage(), /livemd\.page/);
+  assert.equal(/AI API keys/i.test(copy.bannerText), false);
 });
 
 test("detectSandboxOrigin, getOriginHostLabel, and scrubDedicatedSandboxStorage behave safely", () => {

@@ -1,8 +1,9 @@
 /* ==========================================================================
-   livemd.page, Clean Full-Screen Browser Livebook Shell (Light & Dark)
+   livemd.page, Clean Full-Screen Browser Livebook Shell
    ========================================================================== */
 
 :root {
+  color-scheme: light;
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Inter, Roboto, sans-serif;
   --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
@@ -23,25 +24,6 @@
   --red: #dc2626;
   --shadow: 0 20px 50px rgba(15, 23, 42, 0.18), 0 4px 14px rgba(15, 23, 42, 0.08);
   --code-bg: #f1f5f9;
-}
-
-:root[data-theme="dark"] {
-  --bg: #0b0f19;
-  --surface: #111827;
-  --surface-subtle: #1e293b;
-  --surface-hover: rgba(255, 255, 255, 0.08);
-  --border: rgba(255, 255, 255, 0.12);
-  --text: #f1f5f9;
-  --text-soft: #cbd5e1;
-  --muted: #94a3b8;
-  --accent: #818cf8;
-  --accent-soft: rgba(129, 140, 248, 0.16);
-  --accent-border: rgba(129, 140, 248, 0.44);
-  --green: #4ade80;
-  --amber: #fbbf24;
-  --red: #f87171;
-  --shadow: 0 24px 60px rgba(0, 0, 0, 0.55), 0 4px 16px rgba(0, 0, 0, 0.32);
-  --code-bg: #0f172a;
 }
 
 * { box-sizing: border-box; }
@@ -514,12 +496,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   gap: 7px;
   font-size: 13px;
   font-weight: 650;
-}
-.drawer-sub {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 400;
-  color: var(--muted);
 }
 .drawer-actions { display: inline-flex; align-items: center; gap: 6px; }
 
@@ -1112,18 +1088,6 @@ input[type="text"]:focus, input[type="url"]:focus, input[type="password"]:focus,
   font-family: var(--font-mono);
   font-size: 12px;
   flex: none;
-}
-
-/* ---------- AI Notebook Assistant Drawer ---------- */
-.ai-drawer {
-  width: min(480px, 100vw);
-}
-.ai-mount {
-  flex: 1 1 auto;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
 }
 
 /* ---------- Dropdown Slot & Share QR ---------- */

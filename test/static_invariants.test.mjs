@@ -63,7 +63,6 @@ test("core frontend modules and edge workers contain zero banned unicode punctua
   const checkedFiles = [
     "public/url_ssrf.js",
     "public/trust_store.js",
-    "public/ai_assistant.js",
     "public/export_import.js",
     "public/app.js",
     "public/config.js",

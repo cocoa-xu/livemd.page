@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="light">
+<html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
@@ -59,10 +59,6 @@
     </div>
 
     <div class="tb-right">
-      <button id="btn-ai" class="tb-btn" type="button" title="Open BYOK AI Notebook Assistant (Cmd/Ctrl+Shift+I)">
-        <span id="ico-ai" class="ico"></span>
-        <span class="lbl tb-hide-sm">AI</span>
-      </button>
       <button id="btn-files" class="tb-btn" type="button" title="Open shared OPFS personal drive and local mounts (Cmd/Ctrl+Shift+E)">
         <span id="ico-files" class="ico"></span>
         <span class="lbl">Files</span>
@@ -78,7 +74,6 @@
       <button id="btn-settings" class="tb-btn icon-only" type="button" title="Machine, storage, and session settings (Cmd/Ctrl+,)" aria-label="Settings">
         <span id="ico-settings" class="ico"></span>
       </button>
-      <button id="btn-theme" class="tb-btn icon-only" type="button" title="Toggle light or dark theme" aria-label="Toggle theme"></button>
     </div>
   </header>
 
@@ -168,21 +163,6 @@
       </div>
       <div id="term-mount" class="term-mount"></div>
     </section>
-
-    <!-- Slide-over AI Notebook Assistant Drawer -->
-    <aside id="ai-drawer" class="side-drawer ai-drawer" aria-label="AI Notebook Assistant" hidden>
-      <div class="drawer-head">
-        <div class="drawer-title">
-          <span id="ico-ai-head" class="ico"></span>
-          <span>AI Assistant</span>
-          <span class="drawer-sub">BYOK</span>
-        </div>
-        <div class="drawer-actions">
-          <button id="btn-ai-close" class="btn subtle sm" type="button">Close</button>
-        </div>
-      </div>
-      <div id="ai-mount" class="ai-mount"></div>
-    </aside>
 
     <!-- Slide-over Files Drawer -->
     <aside id="files-drawer" class="side-drawer" aria-label="Personal Drive Files" hidden>
@@ -438,7 +418,7 @@
           <code id="confirm-import-target" class="confirm-source-val"></code>
         </div>
         <p class="field-hint">
-          Livebook notebooks can execute arbitrary Elixir, Python, and browser code inside this origin when you evaluate cells. Although AI API keys are never written to /home/user OPFS or .livemd files, untrusted notebooks run in the same browser origin as host-stored AI keys. Only evaluate untrusted notebooks in a clean session without saved API keys.
+          Livebook notebooks can execute arbitrary Elixir, Python, and browser code inside the same browser origin when you evaluate cells. Only evaluate untrusted notebooks in an isolated sandbox session.
         </p>
         <div class="inline-actions" style="justify-content:flex-end;margin-top:6px;">
           <button id="btn-confirm-import-no" class="btn subtle" type="button">Skip</button>
@@ -568,7 +548,7 @@
           </div>
 
           <div id="share-full-hint" class="field-hint" style="margin-top:6px;">
-            Collaborators can edit and run notebooks inside Livebook with their own cursor, and cannot access your Settings drawer, Terminal drawer, AI keys, or OPFS backups.
+            Collaborators can edit and run notebooks inside Livebook with their own cursor, and cannot access your Settings drawer, Terminal drawer, or OPFS backups.
           </div>
 
           <label class="field-label" for="inp-host-name" style="margin-top:8px;">Your host display name</label>
@@ -633,7 +613,6 @@
           <div class="shortcut-row"><span>Open Notebook or Repository</span><kbd>Cmd/Ctrl + O</kbd></div>
           <div class="shortcut-row"><span>Toggle Terminal Drawer</span><kbd>Cmd/Ctrl + J</kbd></div>
           <div class="shortcut-row"><span>Toggle Files Drawer</span><kbd>Cmd/Ctrl + Shift + E</kbd></div>
-          <div class="shortcut-row"><span>Toggle AI Assistant</span><kbd>Cmd/Ctrl + Shift + I</kbd></div>
           <div class="shortcut-row"><span>Toggle Settings Drawer</span><kbd>Cmd/Ctrl + ,</kbd></div>
           <div class="shortcut-row"><span>Show Keyboard Shortcuts</span><kbd>?</kbd></div>
           <div class="shortcut-row"><span>Close Modals and Drawers</span><kbd>Esc</kbd></div>

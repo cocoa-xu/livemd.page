@@ -763,9 +763,9 @@ test("site-worker.js enforces sandbox origin noindex, robots.txt disallow, /runt
   );
 
   // Execute the injected scrub script in a VM realm and verify localStorage + sessionStorage clearing
-  const localMap = new Map([["livemd_ai_key", "secret-123"], ["livemd_theme", "dark"]]);
+  const localMap = new Map([["livemd_display_name", "Host"], ["livemd_cpus", "8"]]);
   const sessionMap = new Map([
-    ["livemd_ai_key", "session-secret"],
+    ["livemd_session_secret", "session-secret"],
     ["livemd_sw_claim_reload_ts", "1700000000000"],
   ]);
   const makeStore = (m) => ({
@@ -781,7 +781,7 @@ test("site-worker.js enforces sandbox origin noindex, robots.txt disallow, /runt
   vm.runInContext(scrubMatch[1], scrubCtx);
   assert.equal(scrubCtx.window.__LIVEMD_SANDBOX_MODE__, true);
   assert.equal(localMap.size, 0, "Sandbox scrub must clear localStorage");
-  assert.equal(sessionMap.has("livemd_ai_key"), false, "Sandbox scrub must clear sessionStorage secrets");
+  assert.equal(sessionMap.has("livemd_session_secret"), false, "Sandbox scrub must clear sessionStorage secrets");
   assert.equal(
     sessionMap.get("livemd_sw_claim_reload_ts"),
     "1700000000000",

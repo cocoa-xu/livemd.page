@@ -1,8 +1,8 @@
 // ============================================================================
-// Custom Light/Dark Dropdown Menu (replaces native OS <select>)
+// Custom Dropdown Menu (replaces native OS <select>)
 // Supports fixed option lists, action menus, and optional custom free-text entry.
 // 100% safe DOM node construction (no HTML string injection sinks).
-// Styled via livemd.page CSS variables so it adapts to both light and dark themes.
+// Styled via livemd.page CSS variables.
 // ============================================================================
 
 const SVG_NS = "http://www.w3.org/2000/svg";

@@ -415,7 +415,6 @@ test("app.js satisfies Sprint 1, 2, and 3 integration and security contracts", (
   assert.ok(appSrc.includes("p2pHost.getConnectionStats()"));
   assert.ok(appSrc.includes("IN_APP_WEBVIEW"));
   assert.ok(appSrc.includes("hostStartPostgres"));
-  assert.ok(appSrc.includes("createAiAssistant("));
   assert.ok(appSrc.includes("attachPkgProxy("));
   assert.ok(appSrc.includes("ensureXtermLoaded"));
   assert.ok(appSrc.includes("new ResizeObserver("));
@@ -1014,16 +1013,17 @@ test("LOW-2 & LOW-3: getCompiledKernelModule verifies Wasm SHA-256 before compil
   assert.equal(compileCalls, 1);
 });
 
-test("HIGH-5: SECURITY.md documents same-origin BYOK trust boundary with zero banned punctuation", () => {
+test("SECURITY.md documents same-origin untrusted notebook boundary with zero banned punctuation", () => {
   const secMd = fs.readFileSync(path.join(REPO_ROOT, "SECURITY.md"), "utf8");
   assert.equal(secMd.match(/[—–·：]/g), null, "SECURITY.md must contain zero banned punctuation");
   for (const line of secMd.split("\n")) {
     const cleaned = stripAllowedColonLiterals(line).replace(/`[^`]*`/g, "");
-    assert.ok(!cleaned.includes(":"), `Prose colon found in SECURITY.md: ${line}`);
+    assert.ok(!cleaned.includes(":"), `Prose colon found in SECURITY.md (${line})`);
   }
   assert.match(secMd, /same browser origin/i);
-  assert.match(secMd, /untrusted notebooks/i);
-  assert.match(indexHtml, /same browser origin as host-stored AI keys/i);
+  assert.match(secMd, /untrusted/i);
+  assert.match(indexHtml, /same browser origin/i);
+  assert.match(indexHtml, /untrusted notebooks/i);
 });
 
 // ============================================================================
@@ -1498,11 +1498,6 @@ test("allowLocalMount false blocks /mnt/local and /home/user/local and buildGues
   const nestedGuard = ctx.buildGuestPathGuardSh("$1", "/home/user/a/b/c.livemd");
   assert.ok(nestedGuard.includes('while [ -n "$_gp_rel" ]; do'));
   assert.ok(nestedGuard.includes('[ -L "$_gp_cur" ]'));
-
-  // AI host RPC always forces allowLocalMount false and denyLivebookData true
-  const aiRpcSrc = extractFunctionSource(appSrc, "function callAiHostRpc(");
-  assert.ok(aiRpcSrc.includes("allowLocalMount: false"));
-  assert.ok(aiRpcSrc.includes("denyLivebookData: true"));
 });
 
 test("buildLivebookStartCmd quotes validated origin and exports BEAM allocator and compiler flags", () => {
@@ -1629,7 +1624,6 @@ test("app.js enforces POSIX/OPFS durability, monotonic trust isolation, and perf
 
   // Lazy-loaded heavy secondary modules
   for (const modPath of [
-    "/ai_assistant.js",
     "/export_import.js",
     "/qr_svg.js",
     "/browser_fs.js",
@@ -1638,4 +1632,18 @@ test("app.js enforces POSIX/OPFS durability, monotonic trust isolation, and perf
   ]) {
     assert.ok(appSrc.includes(`import("${modPath}")`), `Expected lazy dynamic import for ${modPath}`);
   }
+});
+
+test("outer shell removes BYOK AI Assistant and light/dark theme toggle and updates Livebook v0.19.13 copy", () => {
+  assert.equal(fs.existsSync(path.join(PUBLIC_DIR, "ai_assistant.js")), false);
+  assert.equal(indexHtml.includes('id="btn-ai"'), false);
+  assert.equal(indexHtml.includes('id="ai-drawer"'), false);
+  assert.equal(indexHtml.includes('id="btn-theme"'), false);
+  assert.equal(appSrc.includes("ai_assistant.js"), false);
+  assert.equal(appSrc.includes("applyTheme"), false);
+  assert.equal(appSrc.includes("livemd_theme"), false);
+  assert.equal(appSrc.includes("v0.19.12"), false);
+  assert.ok(appSrc.includes("Livebook v0.19.13"));
+  assert.ok(appSrc.includes('localStorage.removeItem("livemd_ai_keys_v1")'));
+  assert.ok(appSrc.includes('sessionStorage.removeItem("livemd_ai_keys_v1")'));
 });
