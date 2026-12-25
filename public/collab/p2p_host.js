@@ -7,6 +7,8 @@
 // ============================================================================
 import { CookieJar, guestHttpRequest, openGuestWebSocket } from "../bridge/livebook_bridge.js";
 import {
+  BYE_DRAIN_CAP_MS,
+  ChunkReassembler,
   DEFAULT_ICE_SERVERS,
   FLAG_BIN,
   FLAG_FIN,
@@ -15,11 +17,12 @@ import {
   FRAME_HTTP_RES,
   FRAME_WS_DATA,
   HTTP_TOKEN_RE,
+  MAX_CTRL_BYTES,
   NONCE_HEX_RE,
+  PRE_AUTH_MAX_CTRL_BYTES,
   WS_OP,
   buildSignalUrl,
   computeMutualAuthProof,
-  concatUint8Arrays,
   constantTimeEqual,
   createDataChannelMux,
   createWsFrameReassembler,
@@ -37,6 +40,7 @@ import {
   sendWithBackpressure,
   sha256Hex,
   validateWsProtocols,
+  waitDataChannelDrain,
 } from "./p2p_mux.js";
 
 const utf8Enc = new TextEncoder();
@@ -48,7 +52,11 @@ export const MAX_CONCURRENT_PEER_HTTP = 16;
 export const MAX_PEER_WS = 12;
 export const MAX_PEER_HTTP_REQ_BYTES = 16 * 1024 * 1024;
 export const MAX_PEER_WS_MSG_BYTES = 8 * 1024 * 1024;
+export const MAX_GUEST_HTTP_HEADERS = 128;
+export const HTTP_STREAM_TIMEOUT_MS = 20000;
 
+const MAX_PEER_ALLOWED_SESSIONS = 64;
+const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const MAX_WS_OPEN_JSON_BYTES = 16 * 1024;
 const WS_CHANNEL_LABEL_RE = /^ws:[A-Za-z0-9_-]{1,32}$/;
 const APPROVAL_WAIT_TIMEOUT_MS = 5 * 60 * 1000;
@@ -73,10 +81,73 @@ const STRIP_GUEST_REQ_HEADERS = new Set([
   "transfer-encoding",
   "content-length",
   "accept-encoding",
+  "upgrade",
+  "expect",
+  "te",
+  "trailer",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "proxy-connection",
   "x-forwarded-for",
   "x-forwarded-host",
   "x-forwarded-proto",
 ]);
+
+const STRIP_GUEST_RES_HEADERS = new Set([
+  "set-cookie",
+  "connection",
+  "transfer-encoding",
+  "keep-alive",
+  "upgrade",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailer",
+]);
+
+function normalizeApprovalDeniedReason(reason) {
+  if (reason === "timeout" || reason === "capacity" || reason === "reroute") return reason;
+  if (typeof reason === "string") {
+    const low = reason.toLowerCase();
+    if (low.includes("full") || low.includes("capacity")) return "capacity";
+    if (low.includes("timeout") || low.includes("timed out")) return "timeout";
+    if (low.includes("reroute")) return "reroute";
+  }
+  return "declined";
+}
+
+function normalizeByeReason(reason) {
+  if (reason === "kicked" || reason === "reroute") return reason;
+  return "host-stopped";
+}
+
+function hasTurnServer(list) {
+  if (!Array.isArray(list)) return false;
+  for (const item of list) {
+    const urls =
+      typeof item?.urls === "string"
+        ? [item.urls]
+        : Array.isArray(item?.urls)
+          ? item.urls
+          : [];
+    if (urls.some((u) => typeof u === "string" && /^turns?:/i.test(u.trim()))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function sanitizeHostResponseHeaders(headers) {
+  if (!Array.isArray(headers)) return [];
+  const out = [];
+  for (const pair of headers) {
+    if (!Array.isArray(pair) || pair.length < 2) continue;
+    const name = String(pair[0] || "").trim();
+    if (!name || STRIP_GUEST_RES_HEADERS.has(name.toLowerCase())) continue;
+    out.push([name, String(pair[1] ?? "")]);
+  }
+  return out;
+}
 
 function escapeHtml(s) {
   return String(s ?? "")
@@ -99,6 +170,9 @@ function checkDecodedPathPass(pathname) {
   if (hasControlChars(pathname)) {
     return { action: "deny", reason: "Malformed request path" };
   }
+  if (pathname.includes("?") || pathname.includes("#")) {
+    return { action: "deny", reason: "Malformed request path" };
+  }
   if (pathname.includes("\\") || /%2f|%5c/i.test(pathname)) {
     return { action: "deny", reason: "Invalid path traversal" };
   }
@@ -115,17 +189,23 @@ function checkDecodedPathPass(pathname) {
 
 function normalizeSharePathname(rawPath, maxLen = 4096) {
   if (typeof rawPath !== "string" || rawPath.length === 0 || rawPath.length > maxLen) {
-    return { ok: false, reason: "Malformed request path", pathname: "" };
+    return { ok: false, reason: "Malformed request path", pathname: "", normalizedPath: "" };
   }
-  if (hasControlChars(rawPath) || rawPath.includes("#") || !rawPath.startsWith("/")) {
-    return { ok: false, reason: "Malformed request path", pathname: "" };
+  if (
+    hasControlChars(rawPath) ||
+    rawPath.includes("#") ||
+    !rawPath.startsWith("/") ||
+    !/^\/[\x21-\x7e]*$/.test(rawPath)
+  ) {
+    return { ok: false, reason: "Malformed request path", pathname: "", normalizedPath: "" };
   }
 
   const qIdx = rawPath.indexOf("?");
   const rawPathname = qIdx === -1 ? rawPath : rawPath.slice(0, qIdx);
+  const rawSearch = qIdx === -1 ? "" : rawPath.slice(qIdx);
 
   const pass0 = checkDecodedPathPass(rawPathname);
-  if (pass0) return { ok: false, reason: pass0.reason, pathname: "" };
+  if (pass0) return { ok: false, reason: pass0.reason, pathname: "", normalizedPath: "" };
 
   let current = rawPathname;
   let converged = false;
@@ -134,10 +214,10 @@ function normalizeSharePathname(rawPath, maxLen = 4096) {
     try {
       next = decodeURIComponent(current);
     } catch {
-      return { ok: false, reason: "Malformed request path", pathname: "" };
+      return { ok: false, reason: "Malformed request path", pathname: "", normalizedPath: "" };
     }
     const check = checkDecodedPathPass(next);
-    if (check) return { ok: false, reason: check.reason, pathname: "" };
+    if (check) return { ok: false, reason: check.reason, pathname: "", normalizedPath: "" };
     if (next === current) {
       converged = true;
       break;
@@ -150,62 +230,85 @@ function normalizeSharePathname(rawPath, maxLen = 4096) {
     try {
       next = decodeURIComponent(current);
     } catch {
-      return { ok: false, reason: "Malformed request path", pathname: "" };
+      return { ok: false, reason: "Malformed request path", pathname: "", normalizedPath: "" };
     }
     if (next !== current) {
-      return { ok: false, reason: "Excessive URL encoding", pathname: "" };
+      return { ok: false, reason: "Excessive URL encoding", pathname: "", normalizedPath: "" };
     }
   }
 
   if (!current.startsWith("/")) {
-    return { ok: false, reason: "Malformed request path", pathname: "" };
+    return { ok: false, reason: "Malformed request path", pathname: "", normalizedPath: "" };
   }
 
   const pathname = current.replace(/\/+/g, "/");
+  let encodedPathname;
   try {
     const parsedUrl = new URL(pathname, "http://local");
     if (!parsedUrl.pathname.startsWith("/")) {
-      return { ok: false, reason: "Invalid URL", pathname: "" };
+      return { ok: false, reason: "Invalid URL", pathname: "", normalizedPath: "" };
     }
+    encodedPathname = encodeURI(pathname);
   } catch {
-    return { ok: false, reason: "Invalid URL", pathname: "" };
+    return { ok: false, reason: "Invalid URL", pathname: "", normalizedPath: "" };
   }
 
-  return { ok: true, reason: "", pathname };
+  const normalizedPath = `${encodedPathname}${rawSearch}`;
+  if (!/^\/[\x21-\x7e]*$/.test(normalizedPath)) {
+    return { ok: false, reason: "Malformed request path", pathname: "", normalizedPath: "" };
+  }
+
+  return { ok: true, reason: "", pathname, normalizedPath };
 }
 
-// Normalize and validate a Livebook HTTP request path against the Host's shareScope.
+function hasAllowedSessionId(allowedSessionIds, sessionId) {
+  if (!sessionId || !SESSION_ID_RE.test(sessionId) || !allowedSessionIds) return false;
+  if (allowedSessionIds instanceof Set) return allowedSessionIds.has(sessionId);
+  if (Array.isArray(allowedSessionIds)) return allowedSessionIds.includes(sessionId);
+  return false;
+}
+
+// Normalize and validate a Livebook HTTP request path against the Host shareScope.
 // Multi-pass URL decoding (up to 4 passes until stable) with strict fail-closed validation.
-// Returns { action: "allow" } | { action: "redirect", location } | { action: "deny", reason }.
-export function evaluateShareAccess(rawPath, { shareMode = "full", appSlug = "", allowSource = false } = {}) {
-  if (typeof rawPath !== "string" || rawPath.length === 0 || rawPath.length > 4096) {
-    return { action: "deny", reason: "Malformed request path" };
-  }
-  if (hasControlChars(rawPath) || rawPath.includes("#") || !rawPath.startsWith("/")) {
-    return { action: "deny", reason: "Malformed request path" };
-  }
-
-  if (shareMode === "full") return { action: "allow" };
-
+// Runs normalizeSharePathname even in full mode to block traversal, encoded slashes, and backslashes.
+export function evaluateShareAccess(
+  rawPath,
+  { shareMode = "full", appSlug = "", allowSource = false, allowedSessionIds = null } = {}
+) {
   const norm = normalizeSharePathname(rawPath, 4096);
   if (!norm.ok) {
     return { action: "deny", reason: norm.reason };
   }
-  const pathname = norm.pathname;
+  const { pathname, normalizedPath } = norm;
+
+  if (shareMode === "full") {
+    return { action: "allow", pathname, normalizedPath };
+  }
 
   const cleanSlug = String(appSlug || "").trim();
 
-  // Static & public assets required by Livebook Apps and Kino widgets.
-  // Never allow /live/* or /socket/* over HTTP (blocks /live/longpoll and /socket/longpoll bypasses).
+  // Static and public assets required by Livebook Apps and Kino widgets.
+  // Never allow /live/* or /socket/* over HTTP to prevent longpoll policy bypasses.
   if (
     pathname.startsWith("/assets/") ||
     pathname.startsWith("/images/") ||
     pathname.startsWith("/favicons/") ||
     pathname.startsWith("/iframe/") ||
-    pathname.startsWith("/public/sessions/") ||
     pathname === "/public/health"
   ) {
-    return { action: "allow" };
+    return { action: "allow", pathname, normalizedPath };
+  }
+
+  // Restrict /public/sessions/<id>/* strictly to tracked shared app session IDs.
+  const pubSessMatch = /^\/public\/sessions\/([A-Za-z0-9_-]{1,128})(?:\/|$)/.exec(pathname);
+  if (pubSessMatch) {
+    if (hasAllowedSessionId(allowedSessionIds, pubSessMatch[1])) {
+      return { action: "allow", pathname, normalizedPath };
+    }
+    return {
+      action: "deny",
+      reason: "Session assets are restricted to the shared app session.",
+    };
   }
 
   const isAppSourceRoute = /^\/apps\/[^/]+\/sessions\/[^/]+\/source(?:\/|;|$)/i.test(pathname);
@@ -219,7 +322,7 @@ export function evaluateShareAccess(rawPath, { shareMode = "full", appSlug = "",
       if (!allowSource && isAppSourceRoute) {
         return { action: "deny", reason: "App source viewing is disabled by host" };
       }
-      return { action: "allow" };
+      return { action: "allow", pathname, normalizedPath };
     }
     return { action: "deny", reason: `This invite is restricted to the "${cleanSlug}" app only.` };
   }
@@ -232,7 +335,7 @@ export function evaluateShareAccess(rawPath, { shareMode = "full", appSlug = "",
       if (!allowSource && isAppSourceRoute) {
         return { action: "deny", reason: "App source viewing is disabled by host" };
       }
-      return { action: "allow" };
+      return { action: "allow", pathname, normalizedPath };
     }
     return { action: "deny", reason: "This invite is restricted to deployed Livebook apps only." };
   }
@@ -508,6 +611,8 @@ export function createP2pHost({
   shareMode = "full", // "app" | "apps" | "full"
   appSlug = "",
   allowSource = false,
+  sharedSessionIds = null,
+  httpStreamTimeoutMs = HTTP_STREAM_TIMEOUT_MS,
   getCurrentRoute = () => "/",
   onServerDown = null,
   onStateChange = () => {},
@@ -553,6 +658,71 @@ export function createP2pHost({
     allowSource: Boolean(allowSource),
   };
 
+  const initialSharedSessionIds = new Set(
+    Array.isArray(sharedSessionIds) || sharedSessionIds instanceof Set
+      ? Array.from(sharedSessionIds).filter((id) => typeof id === "string" && SESSION_ID_RE.test(id))
+      : []
+  );
+
+  function wipeCredentials() {
+    roomId = "";
+    roomKeyB64 = "";
+    hostToken = "";
+    roomKnockHash = "";
+    inviteUrl = "";
+  }
+
+  function recordAllowedAppSessionId(peer, sessionId) {
+    if (!peer || !peer.allowedAppSessionIds) return;
+    if (typeof sessionId !== "string" || !SESSION_ID_RE.test(sessionId)) return;
+    if (peer.allowedAppSessionIds.has(sessionId)) {
+      peer.allowedAppSessionIds.delete(sessionId);
+    }
+    peer.allowedAppSessionIds.add(sessionId);
+    while (peer.allowedAppSessionIds.size > MAX_PEER_ALLOWED_SESSIONS) {
+      const oldest = peer.allowedAppSessionIds.keys().next().value;
+      if (oldest === undefined) break;
+      peer.allowedAppSessionIds.delete(oldest);
+    }
+  }
+
+  function isAllowedAppSlugMatch(slug) {
+    if (!slug) return false;
+    if (shareScope.shareMode === "apps") return true;
+    if (shareScope.shareMode === "app") return slug === shareScope.appSlug;
+    return false;
+  }
+
+  function recordAppSessionsFromText(peer, text) {
+    if (!peer || shareScope.shareMode === "full" || typeof text !== "string" || !text) return;
+    const appSessRe = /\/apps\/([^/"'\s?#\\]+)\/sessions\/([A-Za-z0-9_-]{1,128})(?:[/"'\s?#\\]|$)/g;
+    let m;
+    while ((m = appSessRe.exec(text)) !== null) {
+      if (isAllowedAppSlugMatch(m[1])) {
+        recordAllowedAppSessionId(peer, m[2]);
+      }
+    }
+    const pubSessRe = /\/public\/sessions\/([A-Za-z0-9_-]{1,128})\//g;
+    while ((m = pubSessRe.exec(text)) !== null) {
+      recordAllowedAppSessionId(peer, m[1]);
+    }
+  }
+
+  function recordAppSessionsFromLocation(peer, locationHeader) {
+    if (!peer || shareScope.shareMode === "full" || typeof locationHeader !== "string" || !locationHeader) {
+      return;
+    }
+    try {
+      const u = new URL(locationHeader, "http://local");
+      let p = u.pathname;
+      if (p.startsWith("/livebook/")) p = p.slice("/livebook".length);
+      const m = /^\/apps\/([^/]+)\/sessions\/([A-Za-z0-9_-]{1,128})(?:\/|$)/.exec(p);
+      if (m && isAllowedAppSlugMatch(m[1])) {
+        recordAllowedAppSessionId(peer, m[2]);
+      }
+    } catch {}
+  }
+
   function buildInviteUrl(id, keyB64) {
     const currentOrigin = hostOrigin.replace(/\/+$/, "");
     const targetOrigin = normalizedShareOrigin || currentOrigin;
@@ -571,8 +741,6 @@ export function createP2pHost({
     roomKnockHash = "";
     inviteUrl = buildInviteUrl(roomId, roomKeyB64);
   }
-
-  allocateFreshCredentials();
 
   function getLandingRoute() {
     if (shareScope.shareMode === "app" && shareScope.appSlug) {
@@ -669,11 +837,15 @@ export function createP2pHost({
     pendingPeers.clear();
   }
 
-  function cleanupPeer(peerId) {
+  function cleanupPeer(peerId, { keepDcUntilDrain = false } = {}) {
     const p = peers.get(peerId);
     if (!p) return;
     p.closed = true;
     peers.delete(peerId);
+
+    try {
+      p.abortController?.abort(new Error("Peer closed"));
+    } catch {}
 
     if (p.connectTimer) {
       clearTimeout(p.connectTimer);
@@ -694,6 +866,7 @@ export function createP2pHost({
 
     for (const w of p.wsMap.values()) {
       try {
+        w.reassembler?.reset();
         w.port.postMessage({ type: "close", code: 1001, reason: "Peer closed" });
         w.port.close();
       } catch {}
@@ -707,10 +880,62 @@ export function createP2pHost({
     }
     p.wsChannelCleanups.clear();
 
+    for (const item of p.httpPending.values()) {
+      if (item.uploadTimer) {
+        clearTimeout(item.uploadTimer);
+        item.uploadTimer = null;
+      }
+      item.reassembler?.reset();
+    }
     p.httpPending.clear();
-    try { p.mux?.close(); } catch {}
-    try { p.pc?.close(); } catch {}
+    p.activeHttpIds.clear();
+    p.cookieJar?.clear?.();
+
+    if (keepDcUntilDrain && p.ctrlDc && p.ctrlDc.readyState === "open" && p.ctrlDc.bufferedAmount > 0) {
+      p.ctrlDc.onmessage = null;
+      void waitDataChannelDrain(p.ctrlDc, BYE_DRAIN_CAP_MS).finally(() => {
+        try { p.mux?.close(); } catch {}
+        try { p.pc?.close(); } catch {}
+      });
+    } else {
+      try { p.mux?.close(); } catch {}
+      try { p.pc?.close(); } catch {}
+    }
     emitState();
+  }
+
+  async function sendByeAndClosePeer(peer, byeReason = "host-stopped", detail = "", drainCapMs = BYE_DRAIN_CAP_MS) {
+    if (!peer || peer.closed) return false;
+    const normalized = normalizeByeReason(byeReason);
+    if (peer.authenticated && peer.mux?.isOpen()) {
+      peer.closingBye = true;
+      try {
+        peer.mux.sendCtrlSync({
+          op: "bye",
+          reason: normalized,
+          ...(detail ? { detail } : {}),
+        });
+        await peer.mux.waitDrain(drainCapMs);
+      } catch {}
+    }
+    cleanupPeer(peer.peerId);
+    return true;
+  }
+
+  function sendByeSyncAndClosePeer(peer, byeReason = "host-stopped", detail = "") {
+    if (!peer || peer.closed) return false;
+    const normalized = normalizeByeReason(byeReason);
+    let sentBye = false;
+    if (peer.authenticated && !peer.closingBye && peer.mux?.isOpen()) {
+      peer.closingBye = true;
+      sentBye = peer.mux.sendCtrlSync({
+        op: "bye",
+        reason: normalized,
+        ...(detail ? { detail } : {}),
+      });
+    }
+    cleanupPeer(peer.peerId, { keepDcUntilDrain: sentBye });
+    return true;
   }
 
   function sendHttpStatus(peer, id, status, statusText, textBody = "") {
@@ -739,7 +964,15 @@ export function createP2pHost({
       return;
     }
 
-    const verdict = evaluateShareAccess(reqPath, shareScope);
+    if (Array.isArray(reqMeta.headers) && reqMeta.headers.length > MAX_GUEST_HTTP_HEADERS) {
+      sendHttpStatus(peer, id, 431, "Request Header Fields Too Large", "Too many HTTP request headers");
+      return;
+    }
+
+    const verdict = evaluateShareAccess(reqPath, {
+      ...shareScope,
+      allowedSessionIds: peer.allowedAppSessionIds,
+    });
     if (verdict.action === "redirect") {
       if (peer.closed || !peer.mux?.isOpen()) return;
       peer.mux.sendCtrl({
@@ -782,27 +1015,53 @@ export function createP2pHost({
     }
 
     peer.activeHttpCount++;
+    peer.activeHttpIds.add(id);
     try {
-      const targetPort = reqPath.startsWith("/iframe/") ? iframePort : port;
+      const targetPort = verdict.pathname.startsWith("/iframe/") ? iframePort : port;
       const cleanHeaders = sanitizeGuestHeaders(reqMeta.headers);
       const res = await guestHttpRequest(
         vm,
         targetPort,
         {
           method,
-          path: reqPath,
+          path: verdict.normalizedPath,
           headers: cleanHeaders,
           body: bodyBytes && bodyBytes.byteLength > 0 ? bodyBytes : null,
         },
         peer.cookieJar,
         hostHeader,
-        { onServerDown }
+        { onServerDown, signal: peer.abortController?.signal || null }
       );
       if (peer.closed || !peer.mux?.isOpen()) return;
 
       const rawBody = res.body instanceof Uint8Array ? res.body : new Uint8Array(res.body || 0);
       const contentType = getHeaderValue(res.headers, "content-type");
       const contentEncoding = getHeaderValue(res.headers, "content-encoding");
+
+      // Track shared app session IDs only from Livebook responses to allowed /apps/* routes.
+      if (shareScope.shareMode !== "full" && (verdict.pathname === "/apps" || verdict.pathname.startsWith("/apps/"))) {
+        if (res.status >= 300 && res.status < 400) {
+          recordAppSessionsFromLocation(peer, getHeaderValue(res.headers, "location"));
+        } else if (res.status >= 200 && res.status < 300) {
+          const directAppSess = /^\/apps\/([^/]+)\/sessions\/([A-Za-z0-9_-]{1,128})(?:\/|$)/.exec(
+            verdict.pathname
+          );
+          if (directAppSess && isAllowedAppSlugMatch(directAppSess[1])) {
+            recordAllowedAppSessionId(peer, directAppSess[2]);
+          }
+          const ctLower = contentType.toLowerCase();
+          if (
+            rawBody.byteLength > 0 &&
+            rawBody.byteLength <= 2 * 1024 * 1024 &&
+            (!contentEncoding || contentEncoding.trim().toLowerCase() === "identity") &&
+            (ctLower.includes("text/html") || ctLower.includes("application/json") || ctLower.includes("text/plain"))
+          ) {
+            recordAppSessionsFromText(peer, utf8Dec.decode(rawBody));
+          }
+        }
+      }
+
+      const safeResHeaders = sanitizeHostResponseHeaders(res.headers);
 
       let outBody = rawBody;
       let gzipped = false;
@@ -819,7 +1078,7 @@ export function createP2pHost({
         id,
         status: res.status,
         statusText: res.statusText,
-        headers: res.headers,
+        headers: safeResHeaders,
         hasBody,
         ...(gzipped ? { gzip: true } : {}),
       });
@@ -834,6 +1093,7 @@ export function createP2pHost({
         error: String(err?.message || err),
       });
     } finally {
+      peer.activeHttpIds.delete(id);
       peer.activeHttpCount = Math.max(0, peer.activeHttpCount - 1);
     }
   }
@@ -841,6 +1101,19 @@ export function createP2pHost({
   // Fallback multiplexed WebSocket handler over the main "livemd-p2p" DataChannel
   function handleGuestWsOpen(peer, msg) {
     const wsId = msg.id;
+    if (!Number.isSafeInteger(wsId) || wsId < 1 || wsId > 0xffffffff) {
+      return;
+    }
+    if (peer.wsMap.has(wsId)) {
+      peer.mux?.sendCtrl({
+        op: "ws-close",
+        id: wsId,
+        code: 1008,
+        reason: "Duplicate WebSocket stream ID",
+        wasClean: true,
+      });
+      return;
+    }
     const wsPath = typeof msg.path === "string" ? msg.path : "/live/websocket";
     if (!isWsPathAllowed(wsPath, shareScope)) {
       peer.mux?.sendCtrl({
@@ -876,7 +1149,10 @@ export function createP2pHost({
 
     const mc = new MessageChannel();
     const localPort = mc.port1;
-    const entry = { port: localPort, chunks: [], chunkBytes: 0 };
+    const entry = {
+      port: localPort,
+      reassembler: new ChunkReassembler(MAX_PEER_WS_MSG_BYTES),
+    };
     peer.wsMap.set(wsId, entry);
 
     localPort.onmessage = (ev) => {
@@ -885,12 +1161,16 @@ export function createP2pHost({
       if (m.type === "open") {
         peer.mux.sendCtrl({ op: "ws-open-ok", id: wsId, protocol: m.protocol || "" });
       } else if (m.type === "message") {
+        if (!m.binary && shareScope.shareMode !== "full") {
+          recordAppSessionsFromText(peer, String(m.data || ""));
+        }
         const bytes = m.binary ? new Uint8Array(m.data) : utf8Enc.encode(String(m.data || ""));
         peer.mux.sendChunks(FRAME_WS_DATA, wsId, bytes, m.binary ? FLAG_BIN : 0);
       } else if (m.type === "error") {
         peer.mux.sendCtrl({ op: "ws-error", id: wsId, message: m.message || "WebSocket error" });
       } else if (m.type === "close") {
         peer.wsMap.delete(wsId);
+        entry.reassembler.reset();
         peer.mux.sendCtrl({
           op: "ws-close",
           id: wsId,
@@ -1040,6 +1320,9 @@ export function createP2pHost({
               teardown();
             }
           } else if (m.type === "message") {
+            if (!m.binary && shareScope.shareMode !== "full") {
+              recordAppSessionsFromText(peer, String(m.data || ""));
+            }
             const op = m.binary ? WS_OP.BINARY : WS_OP.TEXT;
             const bytes = m.binary ? new Uint8Array(m.data) : utf8Enc.encode(String(m.data || ""));
             const chunks = encodeWsChunks(op, bytes);
@@ -1136,7 +1419,9 @@ export function createP2pHost({
   }
 
   function attachControlDataChannel(peer, dc) {
+    peer.ctrlDc = dc;
     const mux = createDataChannelMux(dc, {
+      getMaxCtrlBytes: () => (peer.authenticated ? MAX_CTRL_BYTES : PRE_AUTH_MAX_CTRL_BYTES),
       onCtrl: async (msg) => {
         if (!msg || typeof msg !== "object" || peer.closed) return;
 
@@ -1226,8 +1511,11 @@ export function createP2pHost({
           return;
         }
 
-        // Strict fail-closed: ignore all non-auth traffic before mutual DTLS auth completes
-        if (!peer.authenticated || peer.status !== "connected") return;
+        // Strict fail-closed drop on any non-auth control frame before mutual DTLS auth completes
+        if (!peer.authenticated || peer.status !== "connected") {
+          cleanupPeer(peer.peerId);
+          return;
+        }
 
         if (msg.op === "hb") {
           mux.sendCtrl({ op: "hb-ack", ...(typeof msg.ts === "number" ? { ts: msg.ts } : {}) });
@@ -1236,12 +1524,35 @@ export function createP2pHost({
         if (msg.op === "hb-ack") return;
 
         if (msg.op === "http-req") {
+          const reqId = msg.id;
+          if (!Number.isSafeInteger(reqId) || reqId < 1 || reqId > 0xffffffff) {
+            return;
+          }
+          if (peer.httpPending.has(reqId) || peer.activeHttpIds.has(reqId)) {
+            sendHttpStatus(peer, reqId, 400, "Bad Request", "Duplicate HTTP request ID");
+            return;
+          }
           if (peer.activeHttpCount + peer.httpPending.size >= MAX_CONCURRENT_PEER_HTTP) {
-            sendHttpStatus(peer, msg.id, 429, "Too Many Requests", "Too many concurrent HTTP requests");
+            sendHttpStatus(peer, reqId, 429, "Too Many Requests", "Too many concurrent HTTP requests");
             return;
           }
           if (msg.hasBody) {
-            peer.httpPending.set(msg.id, { meta: msg, chunks: [], totalBytes: 0 });
+            const pendingItem = {
+              meta: msg,
+              reassembler: new ChunkReassembler(MAX_PEER_HTTP_REQ_BYTES),
+              uploadTimer: null,
+            };
+            if (Number.isFinite(httpStreamTimeoutMs) && httpStreamTimeoutMs > 0) {
+              pendingItem.uploadTimer = setTimeout(() => {
+                pendingItem.uploadTimer = null;
+                if (peer.closed || peer.httpPending.get(reqId) !== pendingItem) return;
+                peer.httpPending.delete(reqId);
+                pendingItem.reassembler.reset();
+                sendHttpStatus(peer, reqId, 408, "Request Timeout", "HTTP request upload timed out");
+              }, httpStreamTimeoutMs);
+              pendingItem.uploadTimer.unref?.();
+            }
+            peer.httpPending.set(reqId, pendingItem);
           } else {
             void executeGuestHttp(peer, msg, null);
           }
@@ -1254,9 +1565,12 @@ export function createP2pHost({
         }
 
         if (msg.op === "ws-close") {
-          const w = peer.wsMap.get(msg.id);
+          const wsId = msg.id;
+          if (!Number.isSafeInteger(wsId) || wsId < 1 || wsId > 0xffffffff) return;
+          const w = peer.wsMap.get(wsId);
           if (w) {
-            peer.wsMap.delete(msg.id);
+            peer.wsMap.delete(wsId);
+            w.reassembler?.reset();
             try {
               w.port.postMessage({ type: "close", code: msg.code ?? 1000, reason: msg.reason || "" });
               w.port.close();
@@ -1265,25 +1579,36 @@ export function createP2pHost({
         }
       },
       onChunk: (frame) => {
-        if (peer.closed || !peer.authenticated || peer.status !== "connected") return;
+        if (peer.closed) return;
+        // Strict fail-closed drop on any binary data chunk before mutual auth completes
+        if (!peer.authenticated || peer.status !== "connected") {
+          cleanupPeer(peer.peerId);
+          return;
+        }
 
         if (frame.type === FRAME_HTTP_REQ) {
           const item = peer.httpPending.get(frame.streamId);
           if (!item) return;
-          if (item.totalBytes + frame.payload.byteLength > MAX_PEER_HTTP_REQ_BYTES) {
+          let body = null;
+          try {
+            body = item.reassembler.push(frame.payload, Boolean(frame.flags & FLAG_FIN));
+          } catch (err) {
+            if (item.uploadTimer) {
+              clearTimeout(item.uploadTimer);
+              item.uploadTimer = null;
+            }
             peer.httpPending.delete(frame.streamId);
-            sendHttpStatus(peer, frame.streamId, 413, "Payload Too Large", "HTTP request body exceeds limit");
+            const status = err?.code === "empty_chunk" ? 400 : 413;
+            const statusText = status === 400 ? "Bad Request" : "Payload Too Large";
+            sendHttpStatus(peer, frame.streamId, status, statusText, String(err?.message || err));
             return;
           }
-          if (frame.payload.byteLength) {
-            const copy = new Uint8Array(frame.payload.byteLength);
-            copy.set(frame.payload);
-            item.chunks.push(copy);
-            item.totalBytes += copy.byteLength;
-          }
-          if (frame.flags & FLAG_FIN) {
+          if (body !== null) {
+            if (item.uploadTimer) {
+              clearTimeout(item.uploadTimer);
+              item.uploadTimer = null;
+            }
             peer.httpPending.delete(frame.streamId);
-            const body = item.chunks.length ? concatUint8Arrays(item.chunks, item.totalBytes) : new Uint8Array(0);
             void executeGuestHttp(peer, item.meta, body);
           }
           return;
@@ -1292,31 +1617,27 @@ export function createP2pHost({
         if (frame.type === FRAME_WS_DATA) {
           const w = peer.wsMap.get(frame.streamId);
           if (!w) return;
-          if (w.chunkBytes + frame.payload.byteLength > MAX_PEER_WS_MSG_BYTES) {
+          let full = null;
+          try {
+            full = w.reassembler.push(frame.payload, Boolean(frame.flags & FLAG_FIN));
+          } catch (err) {
             peer.wsMap.delete(frame.streamId);
+            const code = err?.code === "empty_chunk" ? 1002 : 1009;
+            const reason = String(err?.message || "WebSocket message too large");
             try {
-              w.port.postMessage({ type: "close", code: 1009, reason: "Message too large" });
+              w.port.postMessage({ type: "close", code, reason });
               w.port.close();
             } catch {}
             peer.mux?.sendCtrl({
               op: "ws-close",
               id: frame.streamId,
-              code: 1009,
-              reason: "WebSocket message too large",
+              code,
+              reason,
               wasClean: false,
             });
             return;
           }
-          if (frame.payload.byteLength) {
-            const copy = new Uint8Array(frame.payload.byteLength);
-            copy.set(frame.payload);
-            w.chunks.push(copy);
-            w.chunkBytes += copy.byteLength;
-          }
-          if (frame.flags & FLAG_FIN) {
-            const full = w.chunks.length === 1 ? w.chunks[0] : concatUint8Arrays(w.chunks, w.chunkBytes);
-            w.chunks = [];
-            w.chunkBytes = 0;
+          if (full !== null) {
             const isBin = Boolean(frame.flags & FLAG_BIN);
             if (isBin) {
               if (!isWsBinaryClientFrameAllowed(full, shareScope)) {
@@ -1415,8 +1736,10 @@ export function createP2pHost({
       authAttempted: false,
       acceptsGzip: false,
       closed: false,
+      closingBye: false,
       joinedAt: Date.now(),
       pc,
+      ctrlDc: null,
       mux: null,
       hostNonce: "",
       hostFp: "",
@@ -1430,8 +1753,11 @@ export function createP2pHost({
       authTimer: null,
       disconnectTimer: null,
       hbTimer: null,
+      abortController: typeof AbortController === "function" ? new AbortController() : null,
       cookieJar: new CookieJar(),
+      allowedAppSessionIds: new Set(initialSharedSessionIds),
       activeHttpCount: 0,
+      activeHttpIds: new Set(),
       httpPending: new Map(),
       wsMap: new Map(),
       wsChannelCleanups: new Set(),
@@ -1530,7 +1856,7 @@ export function createP2pHost({
       signalSend({
         type: "signal",
         to: peerId,
-        payload: { type: "approval-denied", reason: "Room is full" },
+        payload: { type: "approval-denied", reason: "capacity" },
       });
       emitState();
       return false;
@@ -1540,23 +1866,20 @@ export function createP2pHost({
     return true;
   }
 
-  function declinePeer(peerId, reason = "Host declined your join request.") {
+  function declinePeer(peerId, reason = "declined") {
     const entry = clearPendingEntry(peerId);
     if (entry) {
       signalSend({
         type: "signal",
         to: peerId,
-        payload: { type: "approval-denied", reason },
+        payload: { type: "approval-denied", reason: normalizeApprovalDeniedReason(reason) },
       });
       emitState();
       return true;
     }
     const p = peers.get(peerId);
     if (!p) return false;
-    try {
-      p.mux?.sendCtrl({ op: "rejected", reason });
-    } catch {}
-    setTimeout(() => cleanupPeer(peerId), 80);
+    sendByeSyncAndClosePeer(p, "kicked", typeof reason === "string" ? reason : "Removed by host.");
     return true;
   }
 
@@ -1736,7 +2059,9 @@ export function createP2pHost({
         if (peers.has(peerId) || pendingPeers.has(peerId)) return;
         const guestName = String(msg.name || "Guest").trim().slice(0, 40) || "Guest";
         if (Array.isArray(msg.iceServers) && msg.iceServers.length) {
-          iceServers = mergeIceServers(msg.iceServers, DEFAULT_ICE_SERVERS);
+          if (hasTurnServer(msg.iceServers) || !hasTurnServer(iceServers)) {
+            iceServers = mergeIceServers(msg.iceServers, DEFAULT_ICE_SERVERS);
+          }
         }
         const peerIce = iceServers;
 
@@ -1744,7 +2069,7 @@ export function createP2pHost({
           signalSend({
             type: "signal",
             to: peerId,
-            payload: { type: "approval-denied", reason: "Room is full" },
+            payload: { type: "approval-denied", reason: "capacity" },
           });
           return;
         }
@@ -1755,7 +2080,7 @@ export function createP2pHost({
           return;
         }
 
-        // Pre-WebRTC approval queue: ZERO RTCPeerConnection created before Host approves!
+        // Pre-WebRTC approval queue prevents RTCPeerConnection creation before host approval
         const entry = {
           peerId,
           name: guestName,
@@ -1766,7 +2091,7 @@ export function createP2pHost({
         };
         entry.waitTimer = setTimeout(() => {
           if (pendingPeers.get(peerId) === entry) {
-            declinePeer(peerId, "Host approval timed out.");
+            declinePeer(peerId, "timeout");
           }
         }, APPROVAL_WAIT_TIMEOUT_MS);
         entry.waitTimer.unref?.();
@@ -1794,7 +2119,11 @@ export function createP2pHost({
         const payload = msg.payload;
         try {
           if (payload.type === "answer" && typeof payload.sdp === "string") {
-            if (peer.authenticated || peer.answerReceived || peer.remoteDescSet) {
+            // Ignore stray post-auth signaling answer instead of dropping a live peer
+            if (peer.authenticated) {
+              return;
+            }
+            if (peer.answerReceived || peer.remoteDescSet) {
               cleanupPeer(msg.from);
               return;
             }
@@ -1821,7 +2150,7 @@ export function createP2pHost({
         } catch (err) {
           if (!peer.closed) {
             cleanupPeer(msg.from);
-            console.warn("[p2p-host] signal error:", err);
+            console.warn("[p2p-host] signal error", err);
           }
         }
         return;
@@ -1927,6 +2256,7 @@ export function createP2pHost({
             stopped = true;
             active = false;
             clearSignalTimers();
+            wipeCredentials();
             emitState();
           }
           reject(err instanceof Error ? err : new Error(String(err)));
@@ -1947,8 +2277,8 @@ export function createP2pHost({
     clearSignalTimers();
     clearAllPendingPeers();
 
-    for (const peerId of Array.from(peers.keys())) {
-      cleanupPeer(peerId);
+    for (const peer of Array.from(peers.values())) {
+      sendByeSyncAndClosePeer(peer, "host-stopped");
     }
 
     const ws = signalWs;
@@ -1964,12 +2294,31 @@ export function createP2pHost({
       } catch {}
     }
 
+    iceServers = DEFAULT_ICE_SERVERS.map((s) => ({ ...s }));
+    wipeCredentials();
+
     if (wasActive) emitState();
     abortPending?.(new Error("Live sharing stopped"));
   }
 
+  async function stopWithBye(reason = "host-stopped") {
+    const byeReason = normalizeByeReason(reason);
+    const myGen = sessionGen;
+    stopped = true;
+    active = false;
+    clearSignalTimers();
+    clearAllPendingPeers();
+    const activePeers = Array.from(peers.values());
+    if (activePeers.length > 0) {
+      await Promise.all(activePeers.map((peer) => sendByeAndClosePeer(peer, byeReason)));
+    }
+    if (myGen === sessionGen) {
+      stop();
+    }
+  }
+
   async function rotateLink() {
-    stop();
+    await stopWithBye("host-stopped");
     allocateFreshCredentials();
     return await start();
   }
@@ -2002,6 +2351,7 @@ export function createP2pHost({
   return {
     start,
     stop,
+    stopWithBye,
     rotateLink,
     getConnectionStats,
     approvePeer,

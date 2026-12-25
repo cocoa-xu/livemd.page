@@ -10,15 +10,13 @@
 //   - Symlink-contained atomic POSIX sh file ops and external import gate
 //   - Hardened P2P WebRTC sharing, BYOK AI Assistant, PG 17, and local mounts
 // ============================================================================
-import { checkSupport, createKernel, decodeSnapshot, encodeSnapshot, resetDataDisk } from "/unkernel/dist/web.mjs";
+import { checkSupport, createKernel, encodeSnapshot, resetDataDisk } from "/unkernel/dist/web.mjs";
 import { RUNTIME_CONFIG } from "/config.js";
 import {
   createLivebookHostBridge,
   ensureServiceWorkerReady,
   queryBridgeHost,
 } from "/bridge/livebook_bridge.js";
-import { createP2pHost } from "/collab/p2p_host.js";
-import { createP2pGuest } from "/collab/p2p_guest.js";
 import {
   buildFallbackManifest,
   clearVmSession,
@@ -44,54 +42,288 @@ import {
 } from "/session.js";
 import {
   OPFS_SNAP_CACHE_DIR,
+  checkOpfsQuotaPressure,
   getCachedSnapPath,
   hasKwsnMagic,
   isCorruptSnapshotRestoreError,
   isOpfsSnapCacheSupported,
   removeCachedSnap,
+  scheduleIdleQuotaSweep,
   writeCachedSnap,
   writeCachedSnapStream,
 } from "/opfs_snap_cache.js";
-import {
-  buildGitArchiveProxyUrl,
-  buildStoredZip,
-  decodeNotebookFragment,
-  encodeNotebookFragment,
-  extractTarGzArchive,
-  fetchGitArchive,
-  hasNotebookFragment,
-  isLikelyRepoImportInput,
-  parseRepoSpec,
-  triggerDownload,
-  validateExternalNotebookUrl,
-} from "/export_import.js";
-import { createAiAssistant } from "/ai_assistant.js";
-import { renderQrSvg } from "/qr_svg.js";
 import { closeAllDropdowns, createDropdown } from "/ui_dropdown.js";
-import { browserFs } from "/browser_fs.js";
 import { attachPkgProxy } from "/pkg_proxy.js";
+import {
+  createTrustStore,
+  detectSandboxOrigin,
+  scrubDedicatedSandboxStorage,
+} from "/trust_store.js";
+import {
+  checkBlockedHost,
+  extractRawHostname,
+  hasTrailingDotHostname,
+  isExternalLoopbackOrLocalHost,
+  isLoopbackHost,
+} from "/url_ssrf.js";
 
 const $ = (id) => document.getElementById(id);
 
-const ICONS = {
-  open: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="18" x2="12" y2="12"/><line x1="9" y1="15" x2="15" y2="15"/></svg>`,
-  badge: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`,
-  home: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>`,
-  folder: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`,
-  file: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`,
-  terminal: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>`,
-  settings: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
-  sun: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>`,
-  moon: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`,
-  copy: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
-  link: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`,
-  download: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`,
-  trash: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`,
-  play: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>`,
-  ai: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><path d="M19 3v4"/><path d="M17 5h4"/></svg>`,
-  shareLock: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>`,
-  shareBroadcast: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49"/><path d="M7.76 16.24a6 6 0 0 1 0-8.49"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/><path d="M4.93 19.07a10 10 0 0 1 0-14.14"/></svg>`,
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+const ICON_DEFS = {
+  open: {
+    size: 14,
+    shapes: [
+      ["path", { d: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" }],
+      ["polyline", { points: "14 2 14 8 20 8" }],
+      ["line", { x1: "12", y1: "18", x2: "12", y2: "12" }],
+      ["line", { x1: "9", y1: "15", x2: "15", y2: "15" }],
+    ],
+  },
+  badge: {
+    size: 14,
+    shapes: [
+      ["path", { d: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" }],
+      ["path", { d: "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" }],
+    ],
+  },
+  home: {
+    size: 14,
+    shapes: [
+      ["path", { d: "M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" }],
+      ["polyline", { points: "9 22 9 12 15 12 15 22" }],
+    ],
+  },
+  folder: {
+    size: 14,
+    shapes: [
+      ["path", { d: "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" }],
+    ],
+  },
+  file: {
+    size: 14,
+    shapes: [
+      ["path", { d: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" }],
+      ["polyline", { points: "14 2 14 8 20 8" }],
+    ],
+  },
+  terminal: {
+    size: 14,
+    shapes: [
+      ["polyline", { points: "4 17 10 11 4 5" }],
+      ["line", { x1: "12", y1: "19", x2: "20", y2: "19" }],
+    ],
+  },
+  settings: {
+    size: 14,
+    shapes: [
+      ["circle", { cx: "12", cy: "12", r: "3" }],
+      [
+        "path",
+        {
+          d: "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z",
+        },
+      ],
+    ],
+  },
+  sun: {
+    size: 14,
+    shapes: [
+      ["circle", { cx: "12", cy: "12", r: "4" }],
+      ["path", { d: "M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41" }],
+    ],
+  },
+  moon: {
+    size: 14,
+    shapes: [
+      ["path", { d: "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" }],
+    ],
+  },
+  copy: {
+    size: 13,
+    shapes: [
+      ["rect", { x: "9", y: "9", width: "13", height: "13", rx: "2", ry: "2" }],
+      ["path", { d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" }],
+    ],
+  },
+  link: {
+    size: 13,
+    shapes: [
+      ["path", { d: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" }],
+      ["path", { d: "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" }],
+    ],
+  },
+  download: {
+    size: 13,
+    shapes: [
+      ["path", { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" }],
+      ["polyline", { points: "7 10 12 15 17 10" }],
+      ["line", { x1: "12", y1: "15", x2: "12", y2: "3" }],
+    ],
+  },
+  trash: {
+    size: 13,
+    shapes: [
+      ["polyline", { points: "3 6 5 6 21 6" }],
+      ["path", { d: "M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" }],
+    ],
+  },
+  play: {
+    size: 13,
+    shapes: [
+      ["polygon", { points: "5 3 19 12 5 21 5 3" }],
+    ],
+  },
+  ai: {
+    size: 14,
+    shapes: [
+      ["path", { d: "M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" }],
+      ["path", { d: "M19 3v4" }],
+      ["path", { d: "M17 5h4" }],
+    ],
+  },
+  shareLock: {
+    size: 14,
+    shapes: [
+      ["rect", { x: "4", y: "11", width: "16", height: "10", rx: "2" }],
+      ["path", { d: "M8 11V7a4 4 0 0 1 8 0v4" }],
+    ],
+  },
+  shareBroadcast: {
+    size: 14,
+    shapes: [
+      ["circle", { cx: "12", cy: "12", r: "2" }],
+      ["path", { d: "M16.24 7.76a6 6 0 0 1 0 8.49" }],
+      ["path", { d: "M7.76 16.24a6 6 0 0 1 0-8.49" }],
+      ["path", { d: "M19.07 4.93a10 10 0 0 1 0 14.14" }],
+      ["path", { d: "M4.93 19.07a10 10 0 0 1 0-14.14" }],
+    ],
+  },
 };
+
+function createSvgIcon(name) {
+  const def = ICON_DEFS[name] || ICON_DEFS.file;
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("width", String(def.size));
+  svg.setAttribute("height", String(def.size));
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  for (const [tag, attrs] of def.shapes) {
+    const node = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      node.setAttribute(k, v);
+    }
+    svg.appendChild(node);
+  }
+  return svg;
+}
+
+function setIcon(container, name) {
+  if (!container) return;
+  container.replaceChildren(createSvgIcon(name));
+}
+
+function el(tag, props = null, ...children) {
+  const node = document.createElement(tag);
+  if (props) {
+    for (const [k, v] of Object.entries(props)) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k === "className") node.className = String(v);
+      else if (k === "style" && typeof v === "string") node.style.cssText = v;
+      else if (k === "disabled" || k === "hidden" || k === "readOnly" || k === "checked") {
+        node[k] = Boolean(v);
+      } else if (k === "textContent") node.textContent = String(v);
+      else node.setAttribute(k, String(v));
+    }
+  }
+  for (const child of children) {
+    if (child === undefined || child === null || child === false) continue;
+    if (typeof child === "string" || typeof child === "number") {
+      node.appendChild(document.createTextNode(String(child)));
+    } else {
+      node.appendChild(child);
+    }
+  }
+  return node;
+}
+
+// ---------- Lazy Loaders for Secondary Modules ----------
+let exportImportModPromise = null;
+function getExportImportMod() {
+  if (!exportImportModPromise) {
+    exportImportModPromise = import("/export_import.js").catch((err) => {
+      exportImportModPromise = null;
+      throw err;
+    });
+  }
+  return exportImportModPromise;
+}
+
+let aiAssistantModPromise = null;
+function getAiAssistantMod() {
+  if (!aiAssistantModPromise) {
+    aiAssistantModPromise = import("/ai_assistant.js").catch((err) => {
+      aiAssistantModPromise = null;
+      throw err;
+    });
+  }
+  return aiAssistantModPromise;
+}
+
+let qrSvgModPromise = null;
+function getQrSvgMod() {
+  if (!qrSvgModPromise) {
+    qrSvgModPromise = import("/qr_svg.js").catch((err) => {
+      qrSvgModPromise = null;
+      throw err;
+    });
+  }
+  return qrSvgModPromise;
+}
+
+let browserFsModPromise = null;
+function getBrowserFsMod() {
+  if (!browserFsModPromise) {
+    browserFsModPromise = import("/browser_fs.js").catch((err) => {
+      browserFsModPromise = null;
+      throw err;
+    });
+  }
+  return browserFsModPromise;
+}
+
+let p2pHostModPromise = null;
+function getP2pHostMod() {
+  if (!p2pHostModPromise) {
+    p2pHostModPromise = import("/collab/p2p_host.js").catch((err) => {
+      p2pHostModPromise = null;
+      throw err;
+    });
+  }
+  return p2pHostModPromise;
+}
+
+let p2pGuestModPromise = null;
+function getP2pGuestMod() {
+  if (!p2pGuestModPromise) {
+    p2pGuestModPromise = import("/collab/p2p_guest.js").catch((err) => {
+      p2pGuestModPromise = null;
+      throw err;
+    });
+  }
+  return p2pGuestModPromise;
+}
+
+const BEAM_ERL_OPTIONS =
+  "+fnu +MBas aobf +MHas aobf +MBlmbcs 512 +MHlmbcs 512 +MBsmbcs 128 +MHsmbcs 128";
+const DEV_ERL_COMPILER_OPTIONS =
+  "[no_ssa_opt,no_bool_opt,no_bsm_opt,no_share_opt,no_recv_opt,no_postopt,no_throw_opt]";
 
 const LOCK_NAME = "livemd_page_vm_host";
 const CLUSTER_CHANNEL = "livemd_page_cluster_v1";
@@ -200,6 +432,182 @@ const PERL_LIST_DIR_SCRIPT =
   '(my $s = $n) =~ s/[\\t\\r\\n]/ /g; ' +
   'print "$t\\t$sz\\t$mt\\t$s\\n"; } closedir($dh);';
 
+// ---------- Monotonic Trust Store & Sandbox Isolation ----------
+function hasNotebookFragmentFast(hashStr) {
+  const raw = String(hashStr || "").trim().replace(/^#/, "");
+  if (!raw) return false;
+  for (const part of raw.split("&")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    const k = part.slice(0, eq).trim().toLowerCase();
+    if ((k === "notebook" || k === "repro") && part.slice(eq + 1).trim()) return true;
+  }
+  return false;
+}
+
+function hasUntrustedExternalLaunchParams() {
+  return Boolean(
+    (RUNTIME_CONFIG.initialRepoSpec && RUNTIME_CONFIG.initialRepoSpec.trim()) ||
+      (RUNTIME_CONFIG.initialNotebookUrl && RUNTIME_CONFIG.initialNotebookUrl.trim()) ||
+      hasNotebookFragmentFast(RUNTIME_CONFIG.initialHashRaw)
+  );
+}
+
+// Actively purge any legacy persisted AI API keys at startup
+try { sessionStorage.removeItem("livemd_ai_keys_v1"); } catch {}
+try { localStorage.removeItem("livemd_ai_keys_v1"); } catch {}
+
+const isDedicatedSandbox = detectSandboxOrigin(
+  RUNTIME_CONFIG,
+  typeof window !== "undefined" ? window : null
+);
+const configuredSandboxOrigin =
+  typeof RUNTIME_CONFIG.sandboxOrigin === "string"
+    ? RUNTIME_CONFIG.sandboxOrigin.trim().replace(/\/+$/, "")
+    : "";
+const configuredPrimaryOrigin =
+  typeof RUNTIME_CONFIG.primaryOrigin === "string" && RUNTIME_CONFIG.primaryOrigin.trim()
+    ? RUNTIME_CONFIG.primaryOrigin.trim().replace(/\/+$/, "")
+    : RUNTIME_CONFIG.siteOrigin || "https://livemd.page";
+
+if (isDedicatedSandbox) {
+  scrubDedicatedSandboxStorage(typeof window !== "undefined" ? window : null);
+}
+
+const trustStore = createTrustStore({
+  isSandboxOrigin: isDedicatedSandbox,
+  sandboxOrigin: configuredSandboxOrigin,
+  primaryOrigin: configuredPrimaryOrigin,
+});
+
+// Lock persistent storage, API keys, and local folder mount BEFORE confirmation or VM boot
+// whenever an untrusted external launch parameter (?url=, ?repo=, #notebook=, #repro=) is present.
+if (hasUntrustedExternalLaunchParams()) {
+  trustStore.markUntrustedImport("External URL, repository, or shared notebook link");
+}
+
+function buildCrossOriginSandboxUrl(loc = location) {
+  if (trustStore.isSandboxOrigin || RUNTIME_CONFIG.isLocal) return null;
+  if (!configuredSandboxOrigin || configuredSandboxOrigin === loc.origin) return null;
+  try {
+    const target = new URL("/", configuredSandboxOrigin);
+    const incoming = new URLSearchParams(String(loc.search || ""));
+    for (const k of ["url", "repo", "ref", "subdir"]) {
+      const v = incoming.get(k);
+      if (typeof v === "string" && v.trim()) target.searchParams.set(k, v);
+    }
+    if (hasNotebookFragmentFast(loc.hash)) {
+      target.hash = loc.hash;
+    }
+    return target.toString();
+  } catch {
+    return null;
+  }
+}
+
+function stripExternalImportParamsFromUrl({ includePath = false } = {}) {
+  try {
+    const clean = new URL(location.href);
+    clean.searchParams.delete("url");
+    clean.searchParams.delete("repo");
+    clean.searchParams.delete("ref");
+    clean.searchParams.delete("subdir");
+    if (includePath) clean.searchParams.delete("path");
+    if (hasNotebookFragmentFast(clean.hash)) {
+      clean.hash = "";
+    }
+    history.replaceState(null, "", `${clean.pathname}${clean.search}${clean.hash}`);
+  } catch {}
+}
+
+function shQuote(s) {
+  return `'${String(s).replace(/'/g, "'\\''")}'`;
+}
+
+function validateWispUrl(raw, { allowEmpty = true } = {}) {
+  if (raw === null || raw === undefined) {
+    return allowEmpty ? { ok: true, url: "" } : { ok: false, error: "Wisp URL is required." };
+  }
+  const trimmed = String(raw).trim();
+  if (!trimmed) {
+    return allowEmpty ? { ok: true, url: "" } : { ok: false, error: "Wisp URL is required." };
+  }
+  if (/[\u0000-\u001f\u007f\s\\]/.test(trimmed)) {
+    return { ok: false, error: "Wisp URL contains invalid characters." };
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "Invalid Wisp URL format." };
+  }
+  const authMatch = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/([^/?#]*)/.exec(trimmed);
+  if (parsed.username || parsed.password || (authMatch && authMatch[1].includes("@"))) {
+    return { ok: false, error: "Wisp URL must not contain embedded credentials." };
+  }
+  if (parsed.hash) {
+    return { ok: false, error: "Wisp URL must not contain a URL fragment." };
+  }
+  const rawHost = extractRawHostname(trimmed);
+  if (rawHost.includes("%") || parsed.hostname.includes("%")) {
+    return { ok: false, error: "Wisp URL must not contain an IPv6 zone identifier." };
+  }
+  if (hasTrailingDotHostname(rawHost) || hasTrailingDotHostname(parsed.hostname)) {
+    return { ok: false, error: "Wisp URL hostname must not end with a trailing dot." };
+  }
+  const isLoopback = isLoopbackHost(parsed.hostname) && isLoopbackHost(rawHost);
+  const isWss = parsed.protocol === "wss:";
+  const isLoopbackWs = parsed.protocol === "ws:" && isLoopback;
+  if (!isWss && !isLoopbackWs) {
+    return {
+      ok: false,
+      error: "Wisp URL must use wss:// (or ws:// for localhost, 127.0.0.1, or [::1]).",
+    };
+  }
+  if (!isLoopback) {
+    const blockedErr = checkBlockedHost(parsed.hostname) || checkBlockedHost(rawHost);
+    if (blockedErr) {
+      return { ok: false, error: blockedErr };
+    }
+    if (
+      isExternalLoopbackOrLocalHost(parsed.hostname) ||
+      isExternalLoopbackOrLocalHost(rawHost)
+    ) {
+      return { ok: false, error: "Private or local Wisp URL hostname is not allowed." };
+    }
+  }
+  return { ok: true, url: parsed.href };
+}
+
+function readSafePref(key) {
+  if (trustStore.isSandboxOrigin) return null;
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeSafePref(key, val) {
+  if (trustStore.isSandboxOrigin) return;
+  try {
+    localStorage.setItem(key, String(val));
+  } catch {}
+}
+
+function resolveInitialWispUrl() {
+  if (RUNTIME_CONFIG.wispOverride !== null) {
+    const check = validateWispUrl(RUNTIME_CONFIG.wispOverride, { allowEmpty: true });
+    return check.ok ? check.url : RUNTIME_CONFIG.defaultWispUrl;
+  }
+  const saved = readSafePref("livemd_wisp_url");
+  if (saved === null) return RUNTIME_CONFIG.defaultWispUrl;
+  const check = validateWispUrl(saved, { allowEmpty: true });
+  if (check.ok) return check.url;
+  try { localStorage.removeItem("livemd_wisp_url"); } catch {}
+  return RUNTIME_CONFIG.defaultWispUrl;
+}
+
 // ---------- Global State ----------
 const initialFullPageUrl = location.href;
 const tabId = `tab_${Math.random().toString(36).slice(2, 10)}`;
@@ -218,9 +626,14 @@ let hostBridgeSeq = 0;
 let hostBridgeId = "";
 let lastSeenHostBridgeId = "";
 let activeVmHasPostgresSlot = false;
+let opfsDataMounted = false;
 let pkgProxyHandle = null;
 let aiAssistant = null;
+let aiAssistantInitPromise = null;
 let guestPkgRelayReady = false;
+let secondaryPreloadStarted = false;
+let prefetchedSupportPromise = null;
+let prefetchedManifestPromise = null;
 
 let p2pHost = null;
 let p2pGuest = null;
@@ -251,15 +664,12 @@ let shareAppDropdown = null;
 
 let configuredCpus =
   RUNTIME_CONFIG.cpusOverride ??
-  Math.max(1, Math.min(16, Number(localStorage.getItem("livemd_cpus")) || 8));
-let configuredDriveGiB = Math.max(8, Math.min(32, Number(localStorage.getItem("livemd_drive_gib")) || 8));
-let configuredWispUrl =
-  RUNTIME_CONFIG.wispOverride !== null
-    ? RUNTIME_CONFIG.wispOverride
-    : localStorage.getItem("livemd_wisp_url") ?? RUNTIME_CONFIG.defaultWispUrl;
-let configuredMac = getOrCreateNetMac();
-let livebookTransport = localStorage.getItem("livemd_transport") || "websocket";
-let currentTheme = localStorage.getItem("livemd_theme") || "light";
+  Math.max(1, Math.min(16, Number(readSafePref("livemd_cpus")) || 8));
+let configuredDriveGiB = Math.max(8, Math.min(32, Number(readSafePref("livemd_drive_gib")) || 8));
+let configuredWispUrl = resolveInitialWispUrl();
+let configuredMac = trustStore.isSandboxOrigin ? "02:4c:69:76:65:01" : getOrCreateNetMac();
+let livebookTransport = readSafePref("livemd_transport") || "websocket";
+let currentTheme = readSafePref("livemd_theme") || "light";
 let browserStorageSummary = "Checking browser storage...";
 
 let activeManifest = buildFallbackManifest(RUNTIME_CONFIG);
@@ -277,9 +687,12 @@ let swOpfsListenerAttached = false;
 let filesCurrentDir = PERSONAL_DRIVE_ROOT;
 let livebookIframe = null;
 let bootLogs = [];
+let bootLogPending = [];
+let bootLogRafId = null;
 let confirmImportResolver = null;
 let xtermLoadPromise = null;
 let termResizeObserver = null;
+let termFitRafId = null;
 let termCtxTargetId = null;
 
 const compiledKernelCache = new Map();
@@ -400,7 +813,10 @@ async function copyTextToClipboard(text) {
 }
 
 // ---------- Path Containment & Symlink Guard (P0-4) ----------
-function normalizeGuestPath(p, { localMountActive = Boolean(activeLocalMount) } = {}) {
+function normalizeGuestPath(
+  p,
+  { localMountActive = Boolean(activeLocalMount), allowLocalMount = true } = {}
+) {
   if (p === undefined || p === null || p === "") return PERSONAL_DRIVE_ROOT;
   const raw = String(p);
   if (raw.includes("\0") || raw.includes("\r") || raw.includes("\n") || raw.includes("\\")) {
@@ -432,7 +848,16 @@ function normalizeGuestPath(p, { localMountActive = Boolean(activeLocalMount) } 
     clean = PERSONAL_DRIVE_ROOT + clean.slice("/my-files".length);
   }
 
-  if (localMountActive) {
+  if (!allowLocalMount) {
+    if (
+      clean === LOCAL_MOUNT_ROOT ||
+      clean.startsWith(`${LOCAL_MOUNT_ROOT}/`) ||
+      clean === "/home/user/local" ||
+      clean.startsWith("/home/user/local/")
+    ) {
+      throw new Error("Access to mounted local folder is restricted");
+    }
+  } else if (localMountActive) {
     if (clean === "/home/user/local") {
       clean = LOCAL_MOUNT_ROOT;
     } else if (clean.startsWith("/home/user/local/")) {
@@ -445,8 +870,7 @@ function normalizeGuestPath(p, { localMountActive = Boolean(activeLocalMount) } 
     clean.startsWith(`${PERSONAL_DRIVE_ROOT}/`) ||
     clean === WORKSPACE_ROOT ||
     clean.startsWith(`${WORKSPACE_ROOT}/`) ||
-    clean === LOCAL_MOUNT_ROOT ||
-    clean.startsWith(`${LOCAL_MOUNT_ROOT}/`);
+    (allowLocalMount && (clean === LOCAL_MOUNT_ROOT || clean.startsWith(`${LOCAL_MOUNT_ROOT}/`)));
 
   if (!allowed) {
     throw new Error("Path escapes allowed workspace roots");
@@ -496,18 +920,26 @@ function isSensitiveLivebookGuestPath(p) {
 function buildGuestPathGuardSh(
   targetExpr = "$1",
   absPath = "",
-  { allowRootItself = false, denyLivebookData = false } = {}
+  { allowRootItself = false, denyLivebookData = false, allowLocalMount = true } = {}
 ) {
   const pathStr = String(absPath || "");
   let rootCase = "";
   let targetCase = "";
+  let baseRoot = "";
   let skipTopSymlinkCheck = false;
+  let allowBaseSymlink = false;
 
   if (pathStr === LOCAL_MOUNT_ROOT || pathStr.startsWith(`${LOCAL_MOUNT_ROOT}/`)) {
+    if (!allowLocalMount) {
+      return 'echo "Access to mounted local folder is restricted" >&2; exit 1; ';
+    }
+    baseRoot = LOCAL_MOUNT_ROOT;
     rootCase = `${LOCAL_MOUNT_ROOT}|${LOCAL_MOUNT_ROOT}/*`;
     targetCase = allowRootItself ? `${LOCAL_MOUNT_ROOT}|${LOCAL_MOUNT_ROOT}/*` : `${LOCAL_MOUNT_ROOT}/*`;
   } else if (pathStr === WORKSPACE_ROOT || pathStr.startsWith(`${WORKSPACE_ROOT}/`)) {
     // /workspace may be a symlink to /data/workspace when OPFS /data is mounted
+    baseRoot = WORKSPACE_ROOT;
+    allowBaseSymlink = true;
     rootCase = `${WORKSPACE_ROOT}|${WORKSPACE_ROOT}/*|/data/workspace|/data/workspace/*`;
     targetCase = allowRootItself
       ? `${WORKSPACE_ROOT}|${WORKSPACE_ROOT}/*|/data/workspace|/data/workspace/*`
@@ -516,15 +948,20 @@ function buildGuestPathGuardSh(
       skipTopSymlinkCheck = true;
     }
   } else if (pathStr === PERSONAL_DRIVE_ROOT || pathStr.startsWith(`${PERSONAL_DRIVE_ROOT}/`)) {
+    baseRoot = PERSONAL_DRIVE_ROOT;
     rootCase = `${PERSONAL_DRIVE_ROOT}|${PERSONAL_DRIVE_ROOT}/*`;
     targetCase = allowRootItself
       ? `${PERSONAL_DRIVE_ROOT}|${PERSONAL_DRIVE_ROOT}/*`
       : `${PERSONAL_DRIVE_ROOT}/*`;
   } else {
-    rootCase = `${PERSONAL_DRIVE_ROOT}|${PERSONAL_DRIVE_ROOT}/*|${WORKSPACE_ROOT}|${WORKSPACE_ROOT}/*|/data/workspace|/data/workspace/*|${LOCAL_MOUNT_ROOT}|${LOCAL_MOUNT_ROOT}/*`;
+    rootCase = allowLocalMount
+      ? `${PERSONAL_DRIVE_ROOT}|${PERSONAL_DRIVE_ROOT}/*|${WORKSPACE_ROOT}|${WORKSPACE_ROOT}/*|/data/workspace|/data/workspace/*|${LOCAL_MOUNT_ROOT}|${LOCAL_MOUNT_ROOT}/*`
+      : `${PERSONAL_DRIVE_ROOT}|${PERSONAL_DRIVE_ROOT}/*|${WORKSPACE_ROOT}|${WORKSPACE_ROOT}/*|/data/workspace|/data/workspace/*`;
     targetCase = allowRootItself
       ? rootCase
-      : `${PERSONAL_DRIVE_ROOT}/*|${WORKSPACE_ROOT}/*|/data/workspace/*|${LOCAL_MOUNT_ROOT}/*`;
+      : allowLocalMount
+        ? `${PERSONAL_DRIVE_ROOT}/*|${WORKSPACE_ROOT}/*|/data/workspace/*|${LOCAL_MOUNT_ROOT}/*`
+        : `${PERSONAL_DRIVE_ROOT}/*|${WORKSPACE_ROOT}/*|/data/workspace/*`;
   }
 
   const isExactRoot =
@@ -537,8 +974,28 @@ function buildGuestPathGuardSh(
       `case "${targetExpr}" in .livebook|.livebook/*|*/.livebook|*/.livebook/*) echo "Access to .livebook is restricted" >&2; exit 1 ;; esac`
     );
   }
+  if (!allowLocalMount) {
+    parts.push(
+      `case "${targetExpr}" in ${LOCAL_MOUNT_ROOT}|${LOCAL_MOUNT_ROOT}/*|/home/user/local|/home/user/local/*) echo "Access to mounted local folder is restricted" >&2; exit 1 ;; esac`
+    );
+  }
   if (!skipTopSymlinkCheck) {
     parts.push(`if [ -L "${targetExpr}" ]; then echo "Symlink path blocked" >&2; exit 1; fi`);
+  }
+  // Check every intermediate path segment from the allowed root for symlinks
+  if (baseRoot) {
+    if (!allowBaseSymlink) {
+      parts.push(`if [ -L "${baseRoot}" ]; then echo "Symlink root blocked" >&2; exit 1; fi`);
+    } else {
+      parts.push(`if [ -L /data/workspace ]; then echo "Symlink workspace root blocked" >&2; exit 1; fi`);
+    }
+    parts.push(
+      `_gp_rel="${targetExpr}"`,
+      `_gp_rel="\${_gp_rel#${baseRoot}}"`,
+      `_gp_rel="\${_gp_rel#/}"`,
+      `_gp_cur="${baseRoot}"`,
+      'while [ -n "$_gp_rel" ]; do case "$_gp_rel" in */*) _gp_seg="${_gp_rel%%/*}"; _gp_rel="${_gp_rel#*/}" ;; *) _gp_seg="$_gp_rel"; _gp_rel="" ;; esac; [ -z "$_gp_seg" ] && continue; _gp_cur="$_gp_cur/$_gp_seg"; if [ -L "$_gp_cur" ]; then echo "Intermediate symlink path blocked" >&2; exit 1; fi; done'
+    );
   }
   if (!isExactRoot) {
     parts.push(
@@ -558,6 +1015,16 @@ function buildGuestPathGuardSh(
     }
     parts.push(
       `case "$_gp_target" in /home/user/.livebook|/home/user/.livebook/*|*/.livebook|*/.livebook/*) echo "Access to .livebook is restricted" >&2; exit 1 ;; esac`
+    );
+  }
+  if (!allowLocalMount) {
+    if (!isExactRoot) {
+      parts.push(
+        `case "$_gp_parent" in ${LOCAL_MOUNT_ROOT}|${LOCAL_MOUNT_ROOT}/*|/home/user/local|/home/user/local/*) echo "Access to mounted local folder is restricted" >&2; exit 1 ;; esac`
+      );
+    }
+    parts.push(
+      `case "$_gp_target" in ${LOCAL_MOUNT_ROOT}|${LOCAL_MOUNT_ROOT}/*|/home/user/local|/home/user/local/*) echo "Access to mounted local folder is restricted" >&2; exit 1 ;; esac`
     );
   }
   return parts.join("; ") + "; ";
@@ -598,7 +1065,11 @@ function generateBrowserEntropyPayload() {
   };
 }
 
-async function reseedSessionEntropy(targetVm, payload = null, { timeoutMs = 15000 } = {}) {
+async function reseedSessionEntropy(
+  targetVm,
+  payload = null,
+  { timeoutMs = 15000, kernelAlreadyMixed = false } = {}
+) {
   if (!targetVm || typeof targetVm.exec !== "function") {
     return {
       ok: false,
@@ -615,12 +1086,12 @@ async function reseedSessionEntropy(targetVm, payload = null, { timeoutMs = 1500
       ? basePayload.freshCookie
       : generateBrowserEntropyPayload().freshCookie;
 
-  let kernelMixed = false;
+  let kernelMixed = Boolean(kernelAlreadyMixed);
   let beamReseeded = false;
   let secretRotated = false;
   let cookieRotated = false;
 
-  if (typeof entropyB64 === "string" && /^[A-Za-z0-9+/=]{16,256}$/.test(entropyB64)) {
+  if (!kernelMixed && typeof entropyB64 === "string" && /^[A-Za-z0-9+/=]{16,256}$/.test(entropyB64)) {
     try {
       const mixRes = await targetVm.exec(
         "sh",
@@ -723,7 +1194,7 @@ async function reseedSessionEntropy(targetVm, payload = null, { timeoutMs = 1500
   };
 }
 
-async function runPrePaintEntropyReseed(targetVm, sessionEntropy) {
+async function runPrePaintEntropyReseed(targetVm, sessionEntropy, { kernelAlreadyMixed = false } = {}) {
   if (!targetVm || !sessionEntropy) {
     throw new Error("Missing VM or session entropy payload");
   }
@@ -743,13 +1214,17 @@ async function runPrePaintEntropyReseed(targetVm, sessionEntropy) {
     return false;
   };
 
+  let mixedDone = Boolean(kernelAlreadyMixed);
   const attemptReseed = async (timeoutMs = 15000) => {
     let timer = null;
     try {
-      return await Promise.race([
-        reseedSessionEntropy(targetVm, sessionEntropy, { timeoutMs }).catch(() => ({
+      const r = await Promise.race([
+        reseedSessionEntropy(targetVm, sessionEntropy, {
+          timeoutMs,
+          kernelAlreadyMixed: mixedDone,
+        }).catch(() => ({
           ok: false,
-          kernelMixed: false,
+          kernelMixed: mixedDone,
           beamReseeded: false,
           secretRotated: false,
           cookieRotated: false,
@@ -758,6 +1233,8 @@ async function runPrePaintEntropyReseed(targetVm, sessionEntropy) {
           timer = setTimeout(() => resolve({ ok: false, timedOut: true }), timeoutMs);
         }),
       ]);
+      if (r?.kernelMixed) mixedDone = true;
+      return r;
     } finally {
       if (timer !== null) clearTimeout(timer);
     }
@@ -780,7 +1257,7 @@ async function runPrePaintEntropyReseed(targetVm, sessionEntropy) {
     return { ok: true, restarted: false };
   }
 
-  // Fail closed: restart Livebook with brand-new LIVEBOOK_SECRET_KEY_BASE and fresh LIVEBOOK_COOKIE
+  // Fail closed by restarting Livebook with brand-new LIVEBOOK_SECRET_KEY_BASE and fresh LIVEBOOK_COOKIE
   logBoot("Preboot secret rotation failed, restarting Livebook with fresh session secrets...");
   const restartRes = await targetVm.exec(
     "sh",
@@ -803,13 +1280,58 @@ function setTopStatus(kind, text) {
   $("status-text").textContent = text;
 }
 
+function flushBootLog() {
+  bootLogRafId = null;
+  const elNode = $("boot-log");
+  if (!elNode) {
+    bootLogPending = [];
+    return;
+  }
+  if (bootLogs.length === 0) {
+    elNode.replaceChildren();
+    bootLogPending = [];
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  if (elNode.childNodes.length === 0 || elNode.childNodes.length + bootLogPending.length > 40) {
+    for (let i = 0; i < bootLogs.length; i++) {
+      frag.appendChild(document.createTextNode(i === 0 ? bootLogs[i] : `\n${bootLogs[i]}`));
+    }
+    elNode.replaceChildren(frag);
+  } else if (bootLogPending.length > 0) {
+    const hasExisting = elNode.childNodes.length > 0;
+    for (let i = 0; i < bootLogPending.length; i++) {
+      const prefix = hasExisting || i > 0 ? "\n" : "";
+      frag.appendChild(document.createTextNode(`${prefix}${bootLogPending[i]}`));
+    }
+    elNode.appendChild(frag);
+  }
+  bootLogPending = [];
+  elNode.scrollTop = elNode.scrollHeight;
+}
+
+function clearBootLogs() {
+  if (bootLogRafId !== null && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(bootLogRafId);
+    bootLogRafId = null;
+  }
+  bootLogs = [];
+  bootLogPending = [];
+  const elNode = $("boot-log");
+  if (elNode) elNode.replaceChildren();
+}
+
 function logBoot(msg) {
-  bootLogs.push(msg);
+  const line = String(msg ?? "");
+  bootLogs.push(line);
   if (bootLogs.length > 40) bootLogs.shift();
-  const el = $("boot-log");
-  if (el) {
-    el.textContent = bootLogs.join("\n");
-    el.scrollTop = el.scrollHeight;
+  bootLogPending.push(line);
+  if (bootLogRafId === null) {
+    if (typeof requestAnimationFrame === "function") {
+      bootLogRafId = requestAnimationFrame(flushBootLog);
+    } else {
+      flushBootLog();
+    }
   }
 }
 
@@ -840,7 +1362,7 @@ function showBusyOverlay(title, steps = [], activeIndex = 0) {
   if (!overlay || !titleEl || !listEl) return;
   titleEl.textContent = title;
   busyStepItems = steps.slice();
-  listEl.innerHTML = "";
+  const frag = document.createDocumentFragment();
   steps.forEach((stepLabel, idx) => {
     const li = document.createElement("li");
     li.className = "busy-step";
@@ -849,9 +1371,10 @@ function showBusyOverlay(title, steps = [], activeIndex = 0) {
     const txt = document.createElement("span");
     txt.textContent = stepLabel;
     li.append(mark, txt);
-    listEl.appendChild(li);
     updateBusyStepNode(li, idx, activeIndex, -1);
+    frag.appendChild(li);
   });
+  listEl.replaceChildren(frag);
   overlay.hidden = false;
 }
 
@@ -907,6 +1430,10 @@ function hideTempStorageBanner() {
 
 function inspectAndSyncTempStorageBanner(targetVm) {
   if (tabRole !== "host") return;
+  if (!trustStore.canUsePersistentStorage()) {
+    showTempStorageBanner(trustStore.getSandboxUiCopy().bannerText);
+    return;
+  }
   const disks = Array.isArray(targetVm?.disks) ? targetVm.disks : [];
   const personalDisk =
     disks.find((d) => d && (d.name === "livemd_drive" || d.index === 2)) || null;
@@ -932,18 +1459,16 @@ function inspectAndSyncTempStorageBanner(targetVm) {
 
 function showToast(title, desc, { accent = false, durationMs = 4500, actions = [] } = {}) {
   const stack = $("toast-stack");
-  const card = document.createElement("div");
-  card.className = "toast-card" + (accent ? " accent" : "");
-  card.innerHTML =
-    `<div class="toast-title"><span>${escapeHtml(title)}</span></div>` +
-    (desc ? `<div class="toast-desc">${escapeHtml(desc)}</div>` : "");
+  const card = el(
+    "div",
+    { className: "toast-card" + (accent ? " accent" : "") },
+    el("div", { className: "toast-title" }, el("span", null, title)),
+    desc ? el("div", { className: "toast-desc" }, desc) : null
+  );
   if (actions.length) {
-    const row = document.createElement("div");
-    row.className = "toast-actions";
+    const row = el("div", { className: "toast-actions" });
     for (const a of actions) {
-      const b = document.createElement("button");
-      b.className = `btn sm ${a.primary ? "primary" : "subtle"}`;
-      b.textContent = a.label;
+      const b = el("button", { className: `btn sm ${a.primary ? "primary" : "subtle"}`, type: "button" }, a.label);
       b.addEventListener("click", () => {
         a.onClick?.(card, b);
       });
@@ -959,8 +1484,8 @@ function showToast(title, desc, { accent = false, durationMs = 4500, actions = [
 function applyTheme(theme) {
   currentTheme = theme === "dark" ? "dark" : "light";
   document.documentElement.dataset.theme = currentTheme;
-  localStorage.setItem("livemd_theme", currentTheme);
-  $("btn-theme").innerHTML = currentTheme === "dark" ? ICONS.sun : ICONS.moon;
+  writeSafePref("livemd_theme", currentTheme);
+  setIcon($("btn-theme"), currentTheme === "dark" ? "sun" : "moon");
   const xTheme = getXtermTheme(currentTheme);
   for (const t of termTabs) {
     if (t.xterm) t.xterm.options.theme = xTheme;
@@ -972,13 +1497,16 @@ function applyTheme(theme) {
 // ---------- Untrusted External Import Confirmation Gate ----------
 function resolveConfirmImport(accepted) {
   const modal = $("modal-confirm-import");
-  if (modal) modal.hidden = true;
+  if (modal) {
+    modal.hidden = true;
+    modal.querySelector("#btn-confirm-import-sandbox")?.remove();
+  }
   const fn = confirmImportResolver;
   confirmImportResolver = null;
   if (fn) fn(Boolean(accepted));
 }
 
-function confirmExternalImport({ kind, target, summary }) {
+function confirmExternalImport({ kind, target, summary, sandboxUrl = null }) {
   if (confirmImportResolver) {
     resolveConfirmImport(false);
   }
@@ -991,7 +1519,25 @@ function confirmExternalImport({ kind, target, summary }) {
     if (kindEl) kindEl.textContent = kind || "External Source";
     if (targetEl) targetEl.textContent = target || "";
     if (summaryEl && summary) summaryEl.textContent = summary;
-    if (modal) modal.hidden = false;
+    if (modal) {
+      modal.querySelector("#btn-confirm-import-sandbox")?.remove();
+      if (sandboxUrl) {
+        const actionsRow = $("btn-confirm-import-yes")?.parentElement;
+        if (actionsRow) {
+          const sandboxBtn = el(
+            "button",
+            { id: "btn-confirm-import-sandbox", className: "btn", type: "button" },
+            "Open in Isolated Sandbox"
+          );
+          sandboxBtn.addEventListener("click", () => {
+            resolveConfirmImport(false);
+            location.assign(sandboxUrl);
+          });
+          actionsRow.insertBefore(sandboxBtn, $("btn-confirm-import-yes"));
+        }
+      }
+      modal.hidden = false;
+    }
     $("btn-confirm-import-yes")?.focus();
   });
 }
@@ -1056,6 +1602,12 @@ async function decryptBackupBytes(encBytes, passphrase) {
 }
 
 async function requestBrowserPersistence() {
+  if (!trustStore.canUsePersistentStorage()) {
+    browserStorageSummary = trustStore.getSandboxUiCopy().bannerText;
+    const descEl = $("st-persist-desc");
+    if (descEl) descEl.textContent = browserStorageSummary;
+    return;
+  }
   if (!navigator.storage) {
     browserStorageSummary = "Browser storage API unavailable.";
     return;
@@ -1075,8 +1627,22 @@ async function requestBrowserPersistence() {
     }
   } catch {}
   browserStorageSummary = `${persisted ? "Persistent storage granted" : "Standard browser storage"}${quotaText}.`;
-  const el = $("st-persist-desc");
-  if (el) el.textContent = browserStorageSummary;
+  const descEl = $("st-persist-desc");
+  if (descEl) descEl.textContent = browserStorageSummary;
+  if (typeof checkOpfsQuotaPressure === "function") {
+    void checkOpfsQuotaPressure({
+      autoPrune: false,
+      onPressure: (res) => {
+        if (res?.isTier3) {
+          showToast(
+            "Browser storage nearly full",
+            "Export a backup of /home/user or clear system caches to avoid storage quota errors.",
+            { accent: true, durationMs: 6500 }
+          );
+        }
+      },
+    }).catch(() => {});
+  }
 }
 
 // ---------- Bounded Streaming External Fetch ----------
@@ -1125,6 +1691,7 @@ async function readBoundedResponseBytes(res, maxBytes = MAX_EXTERNAL_NOTEBOOK_BY
 }
 
 async function resolveExternalNotebookSource(rawInput) {
+  const { validateExternalNotebookUrl } = await getExportImportMod();
   const validated = validateExternalNotebookUrl(rawInput, {
     allowLocalHttp: RUNTIME_CONFIG.isLocal,
   });
@@ -1140,7 +1707,10 @@ async function resolveExternalNotebookSource(rawInput) {
           ? parts[0]
           : "";
       if (gistId) {
-        const apiRes = await fetch(`https://api.github.com/gists/${gistId}`, { credentials: "omit" });
+        const apiRes = await fetch(`https://api.github.com/gists/${gistId}`, {
+          credentials: "omit",
+          redirect: "error",
+        });
         if (apiRes.ok) {
           const data = await apiRes.json();
           const files = Object.values(data.files || {});
@@ -1362,12 +1932,16 @@ async function hostRefreshDriveStats() {
   } catch {}
 }
 
-async function hostWriteFileBytes(destPath, bytes, { sync = true, denyLivebookData = false } = {}) {
+async function hostWriteFileBytes(
+  destPath,
+  bytes,
+  { sync = true, denyLivebookData = false, allowLocalMount = false } = {}
+) {
   if (!vm || !vmReady) throw new Error("VM is not ready.");
   if (denyLivebookData && isSensitiveLivebookGuestPath(destPath)) {
     throw new Error("Writing inside /home/user/.livebook is restricted");
   }
-  const abs = normalizeGuestPath(destPath);
+  const abs = normalizeGuestPath(destPath, { allowLocalMount });
   if (denyLivebookData && isSensitiveLivebookGuestPath(abs)) {
     throw new Error("Writing inside /home/user/.livebook is restricted");
   }
@@ -1383,7 +1957,7 @@ async function hostWriteFileBytes(destPath, bytes, { sync = true, denyLivebookDa
 
   const run = async () => {
     if (!vm || !vmReady) throw new Error("VM is not ready.");
-    const guard = buildGuestPathGuardSh("$1", abs, { denyLivebookData });
+    const guard = buildGuestPathGuardSh("$1", abs, { denyLivebookData, allowLocalMount });
     const parentRootCase = abs.startsWith(`${LOCAL_MOUNT_ROOT}/`)
       ? `${LOCAL_MOUNT_ROOT}|${LOCAL_MOUNT_ROOT}/*`
       : abs.startsWith(`${WORKSPACE_ROOT}/`)
@@ -1394,7 +1968,9 @@ async function hostWriteFileBytes(destPath, bytes, { sync = true, denyLivebookDa
       : "";
 
     const atomicWriteSh =
+      "umask 077; " +
       guard +
+      'if [ -L "$(dirname -- "$1")" ]; then echo "Symlink parent blocked" >&2; exit 1; fi; ' +
       'mkdir -p -- "$(dirname -- "$1")" || exit $?; ' +
       `_gp_p2="$(realpath -m -- "$(dirname -- "$1")")" || exit 1; ` +
       `case "$_gp_p2" in ${parentRootCase}) ;; *) echo "Parent path escapes allowed root" >&2; exit 1 ;; esac; ` +
@@ -1447,7 +2023,9 @@ async function hostWriteFileBytes(destPath, bytes, { sync = true, denyLivebookDa
     if (!usedSpawn) {
       // Guarded POSIX fallback via chunked base64 into mktemp same-filesystem file + atomic mv -f
       const prepSh =
+        "umask 077; " +
         guard +
+        'if [ -L "$(dirname -- "$1")" ]; then echo "Symlink parent blocked" >&2; exit 1; fi; ' +
         'mkdir -p -- "$(dirname -- "$1")" || exit $?; ' +
         `_gp_p2="$(realpath -m -- "$(dirname -- "$1")")" || exit 1; ` +
         `case "$_gp_p2" in ${parentRootCase}) ;; *) echo "Parent path escapes allowed root" >&2; exit 1 ;; esac; ` +
@@ -1511,18 +2089,18 @@ async function hostWriteFileBytes(destPath, bytes, { sync = true, denyLivebookDa
 
 async function hostReadFileBytes(
   fullPath,
-  { maxBytes = MAX_HOST_READ_BYTES, denyLivebookData = false } = {}
+  { maxBytes = MAX_HOST_READ_BYTES, denyLivebookData = false, allowLocalMount = false } = {}
 ) {
   if (!vm || !vmReady) throw new Error("VM is not ready.");
   if (denyLivebookData && isSensitiveLivebookGuestPath(fullPath)) {
     throw new Error("Reading /home/user/.livebook secrets is restricted");
   }
-  const abs = normalizeGuestPath(fullPath);
+  const abs = normalizeGuestPath(fullPath, { allowLocalMount });
   if (denyLivebookData && isSensitiveLivebookGuestPath(abs)) {
     throw new Error("Reading /home/user/.livebook secrets is restricted");
   }
   await pendingFileWrites.get(abs)?.catch(() => {});
-  const guard = buildGuestPathGuardSh("$1", abs, { denyLivebookData });
+  const guard = buildGuestPathGuardSh("$1", abs, { denyLivebookData, allowLocalMount });
   const readSh =
     guard +
     'if [ ! -f "$1" ]; then echo "File not found" >&2; exit 1; fi; ' +
@@ -1582,10 +2160,10 @@ async function hostReadFileBytes(
   return base64ToBytes(b64Res.stdout || "");
 }
 
-async function hostReadTree(dirPath) {
+async function hostReadTree(dirPath, { allowLocalMount = false } = {}) {
   if (!vm || !vmReady) throw new Error("VM is not ready.");
-  const absDir = normalizeGuestPath(dirPath || PERSONAL_DRIVE_ROOT);
-  const guard = buildGuestPathGuardSh("$1", absDir, { allowRootItself: true });
+  const absDir = normalizeGuestPath(dirPath || PERSONAL_DRIVE_ROOT, { allowLocalMount });
+  const guard = buildGuestPathGuardSh("$1", absDir, { allowRootItself: true, allowLocalMount });
   const listRes = await vm.exec(
     "sh",
     [
@@ -1614,12 +2192,12 @@ async function hostReadTree(dirPath) {
   const out = [];
   let totalBytes = 0;
   for (const rel of relPaths) {
-    const fileAbs = normalizeGuestPath(`${absDir}/${rel}`);
+    const fileAbs = normalizeGuestPath(`${absDir}/${rel}`, { allowLocalMount });
     const remaining = MAX_READ_TREE_BYTES - totalBytes;
     if (remaining < 0) {
       throw new Error("Folder exceeds 64 MiB ZIP download limit");
     }
-    const data = await hostReadFileBytes(fileAbs, { maxBytes: remaining });
+    const data = await hostReadFileBytes(fileAbs, { maxBytes: remaining, allowLocalMount });
     totalBytes += data.byteLength;
     if (totalBytes > MAX_READ_TREE_BYTES) {
       throw new Error("Folder exceeds 64 MiB ZIP download limit");
@@ -1629,7 +2207,7 @@ async function hostReadTree(dirPath) {
   return out;
 }
 
-async function hostExecShell({ command, cwd }) {
+async function hostExecShell({ command, cwd, allowLocalMount = false }) {
   if (!vm || !vmReady) throw new Error("VM is not ready.");
   const cmd = typeof command === "string" ? command.trim() : "";
   if (!cmd) throw new Error("Missing shell command");
@@ -1640,11 +2218,15 @@ async function hostExecShell({ command, cwd }) {
   if (isSensitiveLivebookGuestPath(rawCwd)) {
     throw new Error("Shell working directory inside /home/user/.livebook is restricted");
   }
-  const safeCwd = normalizeGuestPath(rawCwd);
+  const safeCwd = normalizeGuestPath(rawCwd, { allowLocalMount });
   if (UNSAFE_SHELL_CWD_RE.test(safeCwd) || isSensitiveLivebookGuestPath(safeCwd)) {
     throw new Error("Shell working directory is restricted");
   }
-  const guard = buildGuestPathGuardSh("$1", safeCwd, { allowRootItself: true, denyLivebookData: true });
+  const guard = buildGuestPathGuardSh("$1", safeCwd, {
+    allowRootItself: true,
+    denyLivebookData: true,
+    allowLocalMount,
+  });
 
   let timer = null;
   const timeoutPromise = new Promise((_, reject) => {
@@ -1674,47 +2256,28 @@ async function hostExecShell({ command, cwd }) {
 async function hostImportNotebookUrl(rawUrl) {
   const { fetchUrl, fileName } = await resolveExternalNotebookSource(rawUrl);
   const safeName = fileName.replace(/[\\/\0\r\n]/g, "_").trim() || "imported.livemd";
-  const destPath = normalizeGuestPath(`/home/user/imported/${safeName}`);
+  const destPath = normalizeGuestPath(`/home/user/imported/${safeName}`, { allowLocalMount: false });
 
-  // Try direct browser fetch first (zero Wisp bandwidth, strict 16 MiB streaming cap)
-  let bytes = null;
-  let browserLimitErr = null;
+  // Strictly fetch in the browser with credentials omitted and redirect error (no guest network fallback)
+  let res;
   try {
-    const res = await fetch(fetchUrl, { mode: "cors", credentials: "omit" });
-    if (res.ok) {
-      bytes = await readBoundedResponseBytes(res, MAX_EXTERNAL_NOTEBOOK_BYTES);
-    }
+    res = await fetch(fetchUrl, { mode: "cors", credentials: "omit", redirect: "error" });
   } catch (err) {
-    if (String(err?.message || "").includes("download limit")) {
-      browserLimitErr = err;
-    }
+    throw new Error(
+      `Could not download notebook directly (${err?.message || "CORS or redirect blocked"}). Use a direct HTTPS raw URL.`
+    );
   }
-  if (browserLimitErr) throw browserLimitErr;
-
-  if (bytes) {
-    await hostWriteFileBytes(destPath, bytes);
-    return { path: destPath, fileName: safeName, via: "browser" };
+  if (res.type === "opaque" || res.type === "opaqueredirect") {
+    try { await res.body?.cancel?.(); } catch {}
+    throw new Error("Blocked opaque or redirected notebook response");
   }
-
-  // Fallback to guest curl over Wisp proxy (enforces HTTPS unless local + 16 MiB size cap + atomic commit)
-  const guard = buildGuestPathGuardSh("$1", destPath);
-  const protoRule = RUNTIME_CONFIG.isLocal ? "=https,http" : "=https";
-  const curlSh =
-    guard +
-    'mkdir -p -- "$(dirname -- "$1")" || exit $?; ' +
-    '_gp_p2="$(realpath -m -- "$(dirname -- "$1")")" || exit 1; ' +
-    `case "$_gp_p2" in ${PERSONAL_DRIVE_ROOT}|${PERSONAL_DRIVE_ROOT}/*) ;; *) echo "Parent path escapes allowed root" >&2; exit 1 ;; esac; ` +
-    '_tmp="$(mktemp "$(dirname -- "$1")/.livemd.tmp.XXXXXX")" || exit 1; ' +
-    `curl -fsSL -g --proto "${protoRule}" --proto-redir "${protoRule}" --max-filesize ${MAX_EXTERNAL_NOTEBOOK_BYTES} --max-time 30 -- "$2" -o "$_tmp" || { _rc=$?; rm -f -- "$_tmp"; exit "$_rc"; }; ` +
-    `_sz=$(wc -c < "$_tmp") || { rm -f -- "$_tmp"; exit 1; }; ` +
-    `if [ "$_sz" -gt ${MAX_EXTERNAL_NOTEBOOK_BYTES} ]; then rm -f -- "$_tmp"; echo "Notebook exceeds 16 MiB download limit" >&2; exit 1; fi; ` +
-    'mv -f -- "$_tmp" "$1" && sync';
-
-  const curl = await vm.exec("sh", ["-c", curlSh, "--", destPath, fetchUrl], { user: "root" });
-  if ((curl.exitCode ?? curl.code) !== 0) {
-    throw new Error((curl.stderr || `Failed to fetch ${fetchUrl}`).trim());
+  if (!res.ok) {
+    try { await res.body?.cancel?.(); } catch {}
+    throw new Error(`Notebook download failed (HTTP ${res.status})`);
   }
-  return { path: destPath, fileName: safeName, via: "wisp" };
+  const bytes = await readBoundedResponseBytes(res, MAX_EXTERNAL_NOTEBOOK_BYTES);
+  await hostWriteFileBytes(destPath, bytes, { allowLocalMount: false });
+  return { path: destPath, fileName: safeName, via: "browser" };
 }
 
 async function hostExportDriveTar() {
@@ -1791,14 +2354,34 @@ async function hostImportDriveTar(rawBytes) {
   const tmpArchive = `/tmp/lm_imp_${randBuf}.tar.gz`;
   const validateAndExtractSh =
     'set -e\n' +
+    'umask 077\n' +
     'ARCHIVE="$1"\n' +
     'trap \'rm -f -- "$ARCHIVE"\' EXIT\n' +
+    'if [ -L /home/user ]; then echo "Refusing symlinked /home/user" >&2; exit 1; fi\n' +
     `_comp_sz=$(wc -c < "$ARCHIVE") || exit 1\n` +
     `if [ "$_comp_sz" -gt ${MAX_IMPORT_TAR_COMPRESSED_BYTES} ]; then\n` +
     '  echo "Backup archive exceeds 256 MiB compressed limit" >&2\n' +
     '  exit 1\n' +
     'fi\n' +
+    'LIST_Q="$(tar --quoting-style=escape -tzf "$ARCHIVE")"\n' +
+    'printf \'%s\\n\' "$LIST_Q" | while IFS= read -r qentry; do\n' +
+    '  [ -z "$qentry" ] && continue\n' +
+    '  case "$qentry" in\n' +
+    '    *\\\\*)\n' +
+    '      echo "Backup archive contains control character, newline, or backslash in path" >&2\n' +
+    '      exit 1\n' +
+    '      ;;\n' +
+    '  esac\n' +
+    'done || exit 1\n' +
     'LIST_V="$(tar -tvzf "$ARCHIVE")"\n' +
+    'LIST_N="$(tar -tzf "$ARCHIVE")"\n' +
+    '_cnt_q="$(printf \'%s\\n\' "$LIST_Q" | awk \'NF { c++ } END { print c + 0 }\')"\n' +
+    '_cnt_n="$(printf \'%s\\n\' "$LIST_N" | awk \'NF { c++ } END { print c + 0 }\')"\n' +
+    '_cnt_v="$(printf \'%s\\n\' "$LIST_V" | awk \'NF { c++ } END { print c + 0 }\')"\n' +
+    'if [ "$_cnt_q" != "$_cnt_n" ] || [ "$_cnt_q" != "$_cnt_v" ]; then\n' +
+    '  echo "Backup archive entry listing mismatch (embedded newline rejected)" >&2\n' +
+    '  exit 1\n' +
+    'fi\n' +
     `printf '%s\\n' "$LIST_V" | awk -v max=${MAX_IMPORT_TAR_DECOMPRESSED_BYTES} '\n` +
     '  NF == 0 { next }\n' +
     '  $1 !~ /^[-d]/ { print "Backup archive contains unsupported link or special file" > "/dev/stderr"; exit 2 }\n' +
@@ -1809,7 +2392,6 @@ async function hostImportDriveTar(rawBytes) {
     '    if (sum > max) { print "Backup archive exceeds 512 MiB decompressed limit" > "/dev/stderr"; exit 4 }\n' +
     '  }\n' +
     '\' || exit 1\n' +
-    'LIST_N="$(tar -tzf "$ARCHIVE")"\n' +
     'printf \'%s\\n\' "$LIST_N" | while IFS= read -r entry; do\n' +
     '  [ -z "$entry" ] && continue\n' +
     '  case "$entry" in\n' +
@@ -1978,13 +2560,17 @@ async function hostStartPostgres({ onStep = null } = {}) {
   if (!vm || !vmReady) throw new Error("VM is not ready.");
   const PGDATA = "/data/databases/postgres/17/main";
 
-  // Step 0: Mount PostgreSQL 17 EROFS
+  // Step 0 Mount PostgreSQL 17 EROFS
   onStep?.(0);
   const mnt = await vm.exec(
     "sh",
     [
       "-c",
       'set -e\n' +
+        'if [ -L /opt/postgres ] || [ -L /data ] || [ -L /data/databases ] || [ -L /data/databases/postgres ] || [ -L /data/databases/postgres/17 ]; then\n' +
+        '  echo "Refusing symlinked PostgreSQL directory" >&2\n' +
+        '  exit 1\n' +
+        'fi\n' +
         'mkdir -p /opt/postgres /data/databases/postgres/17\n' +
         'if ! mountpoint -q /opt/postgres; then\n' +
         DETECT_POSTGRES_DEV_SH +
@@ -2002,7 +2588,7 @@ async function hostStartPostgres({ onStep = null } = {}) {
     throw new Error((mnt.stderr || "Could not mount PostgreSQL 17 image").trim());
   }
 
-  // Step 1: Initialize database cluster
+  // Step 1 Initialize database cluster
   onStep?.(1);
   const initRes = await vm.exec(
     "sh",
@@ -2012,11 +2598,19 @@ async function hostStartPostgres({ onStep = null } = {}) {
         `PGDATA="${PGDATA}"\n` +
         'export PATH="/opt/postgres/bin:$PATH"\n' +
         'export LD_LIBRARY_PATH="/opt/postgres/lib:${LD_LIBRARY_PATH:-}"\n' +
+        'if [ -L /data/databases/postgres ] || [ -L /data/databases/postgres/17 ] || [ -L "$PGDATA" ] || [ -L /tmp/pg_run ]; then\n' +
+        '  echo "Refusing symlinked PostgreSQL data or runtime directory" >&2\n' +
+        '  exit 1\n' +
+        'fi\n' +
         'mkdir -p "$PGDATA" /tmp/pg_run\n' +
         'if ! id -u postgres >/dev/null 2>&1; then\n' +
         '  useradd -r -d /data/databases/postgres -s /bin/sh postgres 2>/dev/null || adduser --system --home /data/databases/postgres postgres 2>/dev/null || true\n' +
         'fi\n' +
-        'chown -R postgres:postgres /data/databases/postgres /tmp/pg_run 2>/dev/null || chown -R postgres /data/databases/postgres /tmp/pg_run 2>/dev/null || true\n' +
+        'if [ -n "$(find -P /data/databases/postgres /tmp/pg_run -type l 2>/dev/null | head -n 1)" ]; then\n' +
+        '  echo "Refusing symlinks inside PostgreSQL directory" >&2\n' +
+        '  exit 1\n' +
+        'fi\n' +
+        'chown -hR postgres:postgres /data/databases/postgres /tmp/pg_run 2>/dev/null || chown -hR postgres /data/databases/postgres /tmp/pg_run 2>/dev/null || true\n' +
         'chmod 700 "$PGDATA" 2>/dev/null || true\n' +
         'if [ ! -x /opt/postgres/bin/pg-start ] && [ ! -f "$PGDATA/PG_VERSION" ]; then\n' +
         '  su -s /bin/sh postgres -c "PATH=/opt/postgres/bin:$PATH LD_LIBRARY_PATH=/opt/postgres/lib initdb -D \'$PGDATA\' -U postgres --auth=trust --encoding=UTF8 --no-locale"\n' +
@@ -2028,7 +2622,7 @@ async function hostStartPostgres({ onStep = null } = {}) {
     throw new Error((initRes.stderr || "Could not initialize PostgreSQL 17 cluster").trim());
   }
 
-  // Step 2: Start PostgreSQL on 127.0.0.1:5432
+  // Step 2 Start PostgreSQL on 127.0.0.1:5432
   onStep?.(2);
   const startRes = await vm.exec(
     "sh",
@@ -2062,7 +2656,7 @@ async function hostStartPostgres({ onStep = null } = {}) {
     throw new Error((startRes.stderr || "Could not start PostgreSQL 17").trim());
   }
 
-  // Step 3: Create livemd database
+  // Step 3 Create livemd database
   onStep?.(3);
   const dbRes = await vm.exec(
     "sh",
@@ -2144,15 +2738,20 @@ async function executeHostOperation(op, args = {}) {
 
   if (op === "listDir") {
     const denyLivebookData = args?.denyLivebookData === true;
+    const allowLocalMount = args?.allowLocalMount === true;
     const rawDir = args.dir || PERSONAL_DRIVE_ROOT;
     if (denyLivebookData && isSensitiveLivebookGuestPath(rawDir)) {
       throw new Error("Access to /home/user/.livebook is restricted");
     }
-    const dir = normalizeGuestPath(rawDir);
+    const dir = normalizeGuestPath(rawDir, { allowLocalMount });
     if (denyLivebookData && isSensitiveLivebookGuestPath(dir)) {
       throw new Error("Access to /home/user/.livebook is restricted");
     }
-    const guard = buildGuestPathGuardSh("$1", dir, { allowRootItself: true, denyLivebookData });
+    const guard = buildGuestPathGuardSh("$1", dir, {
+      allowRootItself: true,
+      denyLivebookData,
+      allowLocalMount,
+    });
     const res = await vm.exec(
       "sh",
       ["-c", `${guard} exec perl -e "$2" -- "$1"`, "--", dir, PERL_LIST_DIR_SCRIPT],
@@ -2169,6 +2768,7 @@ async function executeHostOperation(op, args = {}) {
       const [type, sizeStr, mtimeStr, ...rest] = parts;
       const name = rest.join("\t");
       if (denyLivebookData && name === ".livebook") continue;
+      if (!allowLocalMount && dir === PERSONAL_DRIVE_ROOT && name === "local") continue;
       entries.push({ type, size: Number(sizeStr) || 0, mtime: Number(mtimeStr) || 0, name });
     }
     entries.sort((a, b) => (a.type !== b.type ? (a.type === "d" ? -1 : 1) : a.name.localeCompare(b.name)));
@@ -2176,11 +2776,12 @@ async function executeHostOperation(op, args = {}) {
   }
 
   if (op === "mkdir") {
-    const target = normalizeGuestPath(args.path);
-    const guard = buildGuestPathGuardSh("$1", target);
+    const allowLocalMount = args?.allowLocalMount === true;
+    const target = normalizeGuestPath(args.path, { allowLocalMount });
+    const guard = buildGuestPathGuardSh("$1", target, { allowLocalMount });
     const res = await vm.exec(
       "sh",
-      ["-c", `${guard} mkdir -p -- "$1" && sync`, "--", target],
+      ["-c", `${guard} if [ -L "$(dirname -- "$1")" ]; then echo "Symlink parent blocked" >&2; exit 1; fi; mkdir -p -- "$1" && sync`, "--", target],
       { user: "root" }
     );
     if ((res.exitCode ?? res.code) !== 0) throw new Error((res.stderr || "Could not create folder").trim());
@@ -2188,7 +2789,8 @@ async function executeHostOperation(op, args = {}) {
   }
 
   if (op === "deletePath") {
-    const target = normalizeGuestPath(args.path);
+    const allowLocalMount = args?.allowLocalMount === true;
+    const target = normalizeGuestPath(args.path, { allowLocalMount });
     if (
       target === "/" ||
       target === PERSONAL_DRIVE_ROOT ||
@@ -2197,7 +2799,7 @@ async function executeHostOperation(op, args = {}) {
     ) {
       throw new Error("Cannot delete root directory.");
     }
-    const guard = buildGuestPathGuardSh("$1", target);
+    const guard = buildGuestPathGuardSh("$1", target, { allowLocalMount });
     const res = await vm.exec(
       "sh",
       ["-c", `${guard} rm -rf -- "$1" && sync`, "--", target],
@@ -2209,10 +2811,11 @@ async function executeHostOperation(op, args = {}) {
 
   if (op === "writeFile") {
     const denyLivebookData = args?.denyLivebookData === true;
+    const allowLocalMount = args?.allowLocalMount === true;
     if (denyLivebookData && isSensitiveLivebookGuestPath(args.path)) {
       throw new Error("Writing inside /home/user/.livebook is restricted");
     }
-    const target = normalizeGuestPath(args.path);
+    const target = normalizeGuestPath(args.path, { allowLocalMount });
     if (denyLivebookData && isSensitiveLivebookGuestPath(target)) {
       throw new Error("Writing inside /home/user/.livebook is restricted");
     }
@@ -2222,28 +2825,35 @@ async function executeHostOperation(op, args = {}) {
         : args.bytes instanceof Uint8Array
           ? args.bytes
           : new Uint8Array(args.bytes || []);
-    await hostWriteFileBytes(target, data, { sync: args.sync !== false, denyLivebookData });
+    await hostWriteFileBytes(target, data, {
+      sync: args.sync !== false,
+      denyLivebookData,
+      allowLocalMount,
+    });
     return { path: target };
   }
 
   if (op === "readFile") {
     const denyLivebookData = args?.denyLivebookData === true;
+    const allowLocalMount = args?.allowLocalMount === true;
     if (denyLivebookData && isSensitiveLivebookGuestPath(args.path)) {
       throw new Error("Reading /home/user/.livebook secrets is restricted");
     }
-    const target = normalizeGuestPath(args.path);
+    const target = normalizeGuestPath(args.path, { allowLocalMount });
     if (denyLivebookData && isSensitiveLivebookGuestPath(target)) {
       throw new Error("Reading /home/user/.livebook secrets is restricted");
     }
-    return hostReadFileBytes(target, { denyLivebookData });
+    return hostReadFileBytes(target, { denyLivebookData, allowLocalMount });
   }
 
   if (op === "readTree") {
-    return hostReadTree(args.dir || args.path || PERSONAL_DRIVE_ROOT);
+    const allowLocalMount = args?.allowLocalMount === true;
+    return hostReadTree(args.dir || args.path || PERSONAL_DRIVE_ROOT, { allowLocalMount });
   }
 
   if (op === "exec") {
-    return hostExecShell({ command: args.command, cwd: args.cwd });
+    const allowLocalMount = args?.allowLocalMount === true;
+    return hostExecShell({ command: args.command, cwd: args.cwd, allowLocalMount });
   }
 
   if (op === "importUrl") {
@@ -2253,7 +2863,12 @@ async function executeHostOperation(op, args = {}) {
   if (op === "clearCache") {
     const res = await vm.exec(
       "sh",
-      ["-c", "rm -rf /data/mix/* /data/hex/* /data/cache/* && mkdir -p /data/mix /data/hex /data/cache/pythonx && sync"],
+      [
+        "-c",
+        'set -e; ' +
+          'if [ -L /data ] || [ -L /data/mix ] || [ -L /data/hex ] || [ -L /data/cache ]; then echo "Refusing symlinked cache directory" >&2; exit 1; fi; ' +
+          'rm -rf /data/mix/* /data/hex/* /data/cache/* && mkdir -p /data/mix /data/hex /data/cache/pythonx && sync',
+      ],
       { user: "root" }
     );
     if ((res.exitCode ?? res.code) !== 0) throw new Error((res.stderr || "Clear cache failed").trim());
@@ -2438,12 +3053,13 @@ function spawnGuestShell(cols = 80, rows = 18, kind = "bash") {
     env: {
       PATH: "/opt/livemd/bin:/opt/livemd/elixir/bin:/opt/livemd/erlang/bin:/opt/livemd/python/bin:/opt/postgres/bin:/run/kw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
       TERM: "xterm-256color",
-      ELIXIR_ERL_OPTIONS: "+fnu",
+      ELIXIR_ERL_OPTIONS: BEAM_ERL_OPTIONS,
+      ERL_COMPILER_OPTIONS: DEV_ERL_COMPILER_OPTIONS,
       ERL_LIBS: "/opt/livemd/apps",
-      MIX_HOME: "/data/mix",
-      HEX_HOME: "/data/hex",
-      XDG_CACHE_HOME: "/data/cache",
-      PYTHONX_CACHE_DIR: "/data/cache/pythonx",
+      MIX_HOME: opfsDataMounted ? "/data/mix" : "/tmp/livemd_mix_home",
+      HEX_HOME: opfsDataMounted ? "/data/hex" : "/tmp/livemd_hex_home",
+      XDG_CACHE_HOME: opfsDataMounted ? "/data/cache" : "/tmp/livemd_cache",
+      PYTHONX_CACHE_DIR: opfsDataMounted ? "/data/cache/pythonx" : "/tmp/livemd_cache/pythonx",
       PYTHONX_DL_PATH: "/opt/livemd/python/lib/libpython3.13.so",
       PYTHONX_HOME: "/opt/livemd/python",
       PYTHONX_EXECUTABLE: "/opt/livemd/python/bin/python3.13",
@@ -2455,7 +3071,10 @@ function spawnGuestShell(cols = 80, rows = 18, kind = "bash") {
 
 // ---------- Multi-File Repository & Notebook Fragment Import (P1-2) ----------
 async function importRepoIntoWorkspace(spec, { onStatus = null } = {}) {
-  const destRoot = normalizeGuestPath(`/home/user/imported/${spec.projectSlug}`);
+  const { buildGitArchiveProxyUrl, extractTarGzArchive, fetchGitArchive } = await getExportImportMod();
+  const destRoot = normalizeGuestPath(`/home/user/imported/${spec.projectSlug}`, {
+    allowLocalMount: false,
+  });
   const steps = [
     `Downloading ${spec.displayLabel}`,
     "Extracting archive safely",
@@ -2630,8 +3249,7 @@ function mountLivebookRoute(route = "/") {
     livebookIframe = document.createElement("iframe");
     livebookIframe.title = "Livebook";
     livebookIframe.allow = "clipboard-read; clipboard-write";
-    host.innerHTML = "";
-    host.appendChild(livebookIframe);
+    host.replaceChildren(livebookIframe);
   }
 
   const seq = ++mountRouteSeq;
@@ -2695,10 +3313,14 @@ function mountDefaultHomeOrWelcome({ resumedPersonalSnapshot = false } = {}) {
 }
 
 async function openInitialNotebookOrHome({ resumedPersonalSnapshot = false } = {}) {
+  const sandboxUrl = buildCrossOriginSandboxUrl(location);
+
   // 1. Untrusted ?repo= import gate
   if (RUNTIME_CONFIG.initialRepoSpec) {
+    trustStore.markUntrustedImport("External repository launch parameter");
     const paintPromise = mountDefaultHomeOrWelcome({ resumedPersonalSnapshot });
     try {
+      const { parseRepoSpec } = await getExportImportMod();
       const spec = parseRepoSpec(RUNTIME_CONFIG.initialRepoSpec, {
         ref: RUNTIME_CONFIG.initialRepoRef,
         subdir: RUNTIME_CONFIG.initialRepoSubdir,
@@ -2708,11 +3330,15 @@ async function openInitialNotebookOrHome({ resumedPersonalSnapshot = false } = {
         kind: providerTitle,
         target: `${spec.displayLabel} (${spec.canonicalUrl})`,
         summary: `Import files from this public repository into /home/user/imported/${spec.projectSlug}?`,
+        sandboxUrl,
       });
       if (accepted) {
         await importRepoIntoWorkspace(spec);
+      } else {
+        stripExternalImportParamsFromUrl();
       }
     } catch (err) {
+      stripExternalImportParamsFromUrl();
       showToast("Could not import repository", err?.message || String(err), { durationMs: 6500 });
     }
     return paintPromise;
@@ -2720,8 +3346,10 @@ async function openInitialNotebookOrHome({ resumedPersonalSnapshot = false } = {
 
   // 2. Untrusted ?url= import gate
   if (RUNTIME_CONFIG.initialNotebookUrl) {
+    trustStore.markUntrustedImport("External notebook URL launch parameter");
     const paintPromise = mountDefaultHomeOrWelcome({ resumedPersonalSnapshot });
     try {
+      const { validateExternalNotebookUrl } = await getExportImportMod();
       const validated = validateExternalNotebookUrl(RUNTIME_CONFIG.initialNotebookUrl, {
         allowLocalHttp: RUNTIME_CONFIG.isLocal,
       });
@@ -2729,54 +3357,68 @@ async function openInitialNotebookOrHome({ resumedPersonalSnapshot = false } = {
         kind: "External Notebook URL",
         target: validated.fetchUrl,
         summary: `Download ${validated.fileName} from ${validated.displayHost} and save into /home/user/imported/?`,
+        sandboxUrl,
       });
       if (accepted) {
         const res = await callHostRpc("importUrl", { url: RUNTIME_CONFIG.initialNotebookUrl });
         mountLivebookRoute(`/open?path=${encodeURIComponent(res.path)}`);
         showToast("Notebook loaded", `Saved to ${res.path}`, { durationMs: 3500 });
+      } else {
+        stripExternalImportParamsFromUrl();
       }
     } catch (err) {
+      stripExternalImportParamsFromUrl();
       showToast("Could not load URL", err?.message || String(err), { durationMs: 6500 });
     }
     return paintPromise;
   }
 
   // 3. Untrusted #notebook= / #repro= zero-server fragment import gate
-  if (hasNotebookFragment(RUNTIME_CONFIG.initialHashRaw)) {
+  if (hasNotebookFragmentFast(RUNTIME_CONFIG.initialHashRaw)) {
+    trustStore.markUntrustedImport("Shared notebook URL fragment");
     const paintPromise = mountDefaultHomeOrWelcome({ resumedPersonalSnapshot });
     try {
+      const { decodeNotebookFragment } = await getExportImportMod();
       const decoded = await decodeNotebookFragment(RUNTIME_CONFIG.initialHashRaw);
       const byteLen = new TextEncoder().encode(decoded.text).byteLength;
       const accepted = await confirmExternalImport({
         kind: decoded.kind === "repro" ? "Shared Repro Notebook Link" : "Shared Notebook Link",
         target: `${decoded.filename} (${formatBytes(byteLen)})`,
         summary: "Save this embedded URL notebook into /home/user/imported/ and open it in Livebook?",
+        sandboxUrl,
       });
       if (accepted) {
         const safeName = decoded.filename.replace(/[\\/\0\r\n]/g, "_").trim() || "notebook.livemd";
-        const dest = normalizeGuestPath(`/home/user/imported/${safeName}`);
+        const dest = normalizeGuestPath(`/home/user/imported/${safeName}`, {
+          allowLocalMount: false,
+        });
         const bytes = new TextEncoder().encode(decoded.text);
         const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
         await callHostRpc("writeFile", { path: dest, bytes: buf }, tabRole === "peer" ? [buf] : []);
         mountLivebookRoute(`/open?path=${encodeURIComponent(dest)}`);
         showToast("Shared notebook opened", `Saved to ${dest}`, { durationMs: 3500 });
       }
-      // Clear fragment from URL bar after handling
-      try {
-        history.replaceState(null, "", location.pathname + location.search);
-      } catch {}
+      stripExternalImportParamsFromUrl();
     } catch (err) {
+      stripExternalImportParamsFromUrl();
       showToast("Could not decode shared link", err?.message || String(err), { durationMs: 6500 });
     }
     return paintPromise;
   }
 
-  // 4. Explicit local ?path= inside workspace
+  // 4. Explicit local ?path= inside workspace (block /home/user/.livebook and /mnt/local)
   if (RUNTIME_CONFIG.initialNotebookPath) {
     try {
-      const p = normalizeGuestPath(RUNTIME_CONFIG.initialNotebookPath);
+      if (isSensitiveLivebookGuestPath(RUNTIME_CONFIG.initialNotebookPath)) {
+        throw new Error("Opening files inside /home/user/.livebook is restricted");
+      }
+      const p = normalizeGuestPath(RUNTIME_CONFIG.initialNotebookPath, { allowLocalMount: false });
+      if (isSensitiveLivebookGuestPath(p)) {
+        throw new Error("Opening files inside /home/user/.livebook is restricted");
+      }
       return mountLivebookRoute(`/open?path=${encodeURIComponent(p)}`);
     } catch (err) {
+      stripExternalImportParamsFromUrl({ includePath: true });
       showToast("Invalid notebook path", err?.message || String(err), { durationMs: 5000 });
     }
   }
@@ -2798,29 +3440,48 @@ function getCompiledKernelModule(manifest) {
 
   const expectedSha =
     typeof kInfo.sha256 === "string" && kInfo.sha256.trim() ? kInfo.sha256.trim().toLowerCase() : "";
+  if (expectedSha && !/^[a-f0-9]{64}$/.test(expectedSha)) {
+    return Promise.resolve(null);
+  }
   const cacheKey = `${url}|${expectedSha || manifest?.version || ""}`;
   if (compiledKernelCache.has(cacheKey)) return compiledKernelCache.get(cacheKey);
 
+  const fetchOpts = { mode: "cors", cache: "force-cache", credentials: "same-origin" };
+
+  const compileBufferedVerified = async (respObj) => {
+    const bytes = new Uint8Array(await respObj.arrayBuffer());
+    if (expectedSha) {
+      const actualSha = await sha256Hex(bytes);
+      if (actualSha !== expectedSha) return null;
+    }
+    return await WebAssembly.compile(bytes);
+  };
+
   const promise = (async () => {
     try {
-      const resp = await fetch(url, { mode: "cors", cache: "force-cache" });
+      const resp = await fetch(url, fetchOpts);
       if (!resp.ok) {
         compiledKernelCache.delete(cacheKey);
         return null;
       }
-      const bytes = new Uint8Array(await resp.arrayBuffer());
-      if (expectedSha) {
-        if (!/^[a-f0-9]{64}$/.test(expectedSha)) {
-          compiledKernelCache.delete(cacheKey);
-          return null;
-        }
-        const actualSha = await sha256Hex(bytes);
-        if (actualSha !== expectedSha) {
-          compiledKernelCache.delete(cacheKey);
-          return null;
+      const ct = String(resp.headers?.get?.("content-type") || "").toLowerCase();
+      if (typeof WebAssembly.compileStreaming === "function" && ct.includes("application/wasm")) {
+        try {
+          return await WebAssembly.compileStreaming(resp);
+        } catch {
+          const retryResp = await fetch(url, fetchOpts);
+          if (!retryResp.ok) {
+            compiledKernelCache.delete(cacheKey);
+            return null;
+          }
+          const mod = await compileBufferedVerified(retryResp);
+          if (!mod) compiledKernelCache.delete(cacheKey);
+          return mod;
         }
       }
-      return await WebAssembly.compile(bytes);
+      const mod = await compileBufferedVerified(resp);
+      if (!mod) compiledKernelCache.delete(cacheKey);
+      return mod;
     } catch {
       compiledKernelCache.delete(cacheKey);
       return null;
@@ -2840,21 +3501,23 @@ function collectActiveManifestSnapShas(manifest) {
 }
 
 function scheduleBackgroundOpfsCacheFromUrl(presetKey, sha256, versionedUrl, expectedBytes, paintPromise) {
+  if (!trustStore.canUsePersistentStorage()) return;
   if (!versionedUrl || !sha256 || !isOpfsSnapCacheSupported()) return;
   const activeShas = collectActiveManifestSnapShas(activeManifest);
   const myGen = bootGen;
 
   const runWarmCache = async () => {
-    if (myGen !== bootGen) return;
+    if (myGen !== bootGen || !trustStore.canUsePersistentStorage()) return;
     let res = null;
     try {
       const resolvedUrl = new URL(versionedUrl, location.href);
       const isSameOrigin = resolvedUrl.origin === location.origin;
+      // Match worker HTTP cache partition (credentials same-origin) to prevent duplicate 28 MB download
       res = await fetch(
         versionedUrl,
         isSameOrigin
           ? { cache: "only-if-cached", mode: "same-origin" }
-          : { cache: "force-cache", mode: "cors", credentials: "omit" }
+          : { cache: "force-cache", mode: "cors", credentials: "same-origin" }
       );
       if (myGen !== bootGen || !res.ok || !res.body) {
         res?.body?.cancel?.().catch(() => {});
@@ -2877,7 +3540,7 @@ function scheduleBackgroundOpfsCacheFromUrl(presetKey, sha256, versionedUrl, exp
 
   Promise.resolve(paintPromise)
     .then(() => {
-      if (myGen !== bootGen) return;
+      if (myGen !== bootGen || !trustStore.canUsePersistentStorage()) return;
       if (typeof requestIdleCallback === "function") {
         requestIdleCallback(() => void runWarmCache(), { timeout: 3000 });
       } else {
@@ -2946,25 +3609,50 @@ function buildKernelOptions({
     ...(rtCanLazyOpen ? { size: rt.bytes, lazyOpen: true } : {}),
   };
 
-  const disks = [
-    runtimeDiskSpec,
-    {
-      kind: "data",
-      template: "bundled",
-      backend: "opfs",
-      name: "livemd_system",
-      size: 4 * 1024 * 1024 * 1024, // 4 GiB sparse OPFS system and Mix/Hex/uv cache
-      optional: true,
-    },
-    {
-      kind: "data",
-      template: "bundled",
-      backend: "opfs",
-      name: "livemd_drive",
-      size: configuredDriveGiB * 1024 * 1024 * 1024, // Sparse OPFS personal drive (/home/user, expandable)
-      optional: true,
-    },
-  ];
+  const usePersistentOpfs =
+    typeof trustStore !== "undefined" && typeof trustStore?.canUsePersistentStorage === "function"
+      ? trustStore.canUsePersistentStorage()
+      : true;
+
+  const systemDiskSpec = usePersistentOpfs
+    ? {
+        kind: "data",
+        template: "bundled",
+        backend: "opfs",
+        name: "livemd_system",
+        size: 4 * 1024 * 1024 * 1024, // 4 GiB sparse OPFS system and Mix/Hex/uv cache
+        optional: true,
+      }
+    : {
+        kind: "data",
+        template: "bundled",
+        backend: "idb",
+        mode: "snapshot",
+        snapshotLimit: -1,
+        name: "livemd_system_sandbox_ephemeral",
+        size: 4 * 1024 * 1024 * 1024,
+      };
+
+  const personalDiskSpec = usePersistentOpfs
+    ? {
+        kind: "data",
+        template: "bundled",
+        backend: "opfs",
+        name: "livemd_drive",
+        size: configuredDriveGiB * 1024 * 1024 * 1024, // Sparse OPFS personal drive (/home/user, expandable)
+        optional: true,
+      }
+    : {
+        kind: "data",
+        template: "bundled",
+        backend: "idb",
+        mode: "snapshot",
+        snapshotLimit: -1,
+        name: "livemd_drive_sandbox_ephemeral",
+        size: configuredDriveGiB * 1024 * 1024 * 1024,
+      };
+
+  const disks = [runtimeDiskSpec, systemDiskSpec, personalDiskSpec];
 
   // Opt-in lazy PostgreSQL 17 EROFS (/dev/wde) when available and compatible with snapshot disk slots
   const includePostgresSlot = Boolean(
@@ -3032,6 +3720,30 @@ const LIVEBOOK_STOP_CMD =
   '  sleep 0.1\n' +
   'done\n';
 
+const HEX_MIX_FALLBACK_SH =
+  'if mountpoint -q /data 2>/dev/null && [ ! -L /data ] && [ ! -L /data/hex ] && [ -f /data/hex/.livemd_seed_ok ]; then\n' +
+  '  export HEX_HOME="/data/hex"\n' +
+  'else\n' +
+  '  export HEX_HOME="/tmp/livemd_hex_home"\n' +
+  '  if [ ! -L /tmp/livemd_hex_home ]; then\n' +
+  '    mkdir -p /tmp/livemd_hex_home 2>/dev/null || true\n' +
+  '    if [ -d /opt/livemd/hex_home ] && [ ! -f /tmp/livemd_hex_home/.livemd_seed_ok ]; then\n' +
+  '      cp -a /opt/livemd/hex_home/. /tmp/livemd_hex_home/ 2>/dev/null && touch /tmp/livemd_hex_home/.livemd_seed_ok 2>/dev/null || true\n' +
+  '    fi\n' +
+  '  fi\n' +
+  'fi\n' +
+  'if mountpoint -q /data 2>/dev/null && [ ! -L /data ] && [ ! -L /data/mix ] && [ -f /data/mix/.livemd_seed_ok ]; then\n' +
+  '  export MIX_HOME="/data/mix"\n' +
+  'else\n' +
+  '  export MIX_HOME="/tmp/livemd_mix_home"\n' +
+  '  if [ ! -L /tmp/livemd_mix_home ]; then\n' +
+  '    mkdir -p /tmp/livemd_mix_home 2>/dev/null || true\n' +
+  '    if [ -d /opt/livemd/mix_home ] && [ ! -f /tmp/livemd_mix_home/.livemd_seed_ok ]; then\n' +
+  '      cp -a /opt/livemd/mix_home/. /tmp/livemd_mix_home/ 2>/dev/null && touch /tmp/livemd_mix_home/.livemd_seed_ok 2>/dev/null || true\n' +
+  '    fi\n' +
+  '  fi\n' +
+  'fi\n';
+
 function buildLivebookStartCmd() {
   const { secretKeyBase, freshCookie } = generateBrowserEntropyPayload();
   const safeSecret =
@@ -3042,13 +3754,35 @@ function buildLivebookStartCmd() {
     freshCookie && /^[a-f0-9]{32,128}$/i.test(freshCookie)
       ? freshCookie
       : Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, "0")).join("");
+  const rawOrigin =
+    typeof location !== "undefined" && typeof location.origin === "string"
+      ? location.origin.trim()
+      : "";
+  const safeOrigin =
+    /^https:\/\/(?:[a-z0-9-]+(?:\.[a-z0-9-]+)*|\[[0-9a-f:]+\])(?::\d{1,5})?$/i.test(rawOrigin) ||
+    /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i.test(rawOrigin)
+      ? rawOrigin
+      : "https://livemd.page";
+  const safeIframeUrl = `${safeOrigin}/livebook/iframe/v6.html`;
+  const quoteVal =
+    typeof shQuote === "function" ? shQuote : (v) => `'${String(v).replace(/'/g, "'\\''")}'`;
+  const beamOpts =
+    typeof BEAM_ERL_OPTIONS === "string"
+      ? BEAM_ERL_OPTIONS
+      : "+fnu +MBas aobf +MHas aobf +MBlmbcs 512 +MHlmbcs 512 +MBsmbcs 128 +MHsmbcs 128";
+  const compOpts =
+    typeof DEV_ERL_COMPILER_OPTIONS === "string"
+      ? DEV_ERL_COMPILER_OPTIONS
+      : "[no_ssa_opt,no_bool_opt,no_bsm_opt,no_share_opt,no_recv_opt,no_postopt,no_throw_opt]";
+  const hexMixSh = typeof HEX_MIX_FALLBACK_SH === "string" ? HEX_MIX_FALLBACK_SH : "";
   return (
     'rm -f /tmp/livebook-rpc.env /tmp/.livemd_entropy_rotated\n' +
     'export HOME="/data/livebook_home"\n' +
-    'export MIX_HOME="/data/mix"\n' +
-    'export HEX_HOME="/data/hex"\n' +
+    hexMixSh +
     'export XDG_CACHE_HOME="/data/cache"\n' +
     'export PYTHONX_CACHE_DIR="/data/cache/pythonx"\n' +
+    `export ELIXIR_ERL_OPTIONS=${quoteVal(beamOpts)}\n` +
+    `export ERL_COMPILER_OPTIONS=${quoteVal(compOpts)}\n` +
     (guestPkgRelayReady ? 'export HEX_MIRROR="http://127.0.0.1:4098/hex"\n' : "") +
     'export LIVEBOOK_HOME="/home/user"\n' +
     'export LIVEBOOK_DATA_PATH="/home/user/.livebook"\n' +
@@ -3059,7 +3793,7 @@ function buildLivebookStartCmd() {
     'export LIVEBOOK_IFRAME_PORT="8081"\n' +
     'export LIVEBOOK_IP="127.0.0.1"\n' +
     'export LIVEBOOK_BASE_URL_PATH="/livebook"\n' +
-    `export LIVEBOOK_IFRAME_URL="${location.origin}/livebook/iframe/v6.html"\n` +
+    `export LIVEBOOK_IFRAME_URL=${quoteVal(safeIframeUrl)}\n` +
     'export LIVEBOOK_TOKEN_ENABLED="false"\n' +
     'export LIVEBOOK_SHUTDOWN_ENABLED="false"\n' +
     'export LIVEBOOK_DEFAULT_RUNTIME="standalone"\n' +
@@ -3080,12 +3814,28 @@ function canUsePublicPreboot(manifest) {
   return true;
 }
 
-async function mountOpfsDrivesAfterPreboot() {
+async function mountOpfsDrivesAfterPreboot(sessionEntropy = null) {
+  const entropyB64 =
+    typeof sessionEntropy?.entropyB64 === "string" &&
+    /^[A-Za-z0-9+/=]{16,256}$/.test(sessionEntropy.entropyB64)
+      ? sessionEntropy.entropyB64
+      : "";
+
+  // Single merged post-preboot vm.exec for /dev/urandom entropy mix, OPFS mount
+  // (noatime,nodelalloc,commit=1), atomic .livemd_seed_ok marker + /tmp/livemd_hex_home
+  // fallback, welcome check, pkg relay probe, zram swap, and OOM protection.
   const mnt = await vm.exec(
     "sh",
     [
       "-c",
       'set -e\n' +
+        'if [ -n "$1" ] && [ -w /dev/urandom ] && printf \'%s\' "$1" | base64 -d > /dev/urandom 2>/dev/null; then\n' +
+        '  echo "KERNEL_MIXED=1"\n' +
+        'fi\n' +
+        'if [ -L /data ] || [ -L /home/user ] || [ -L /mnt/local ]; then\n' +
+        '  echo "Refusing symlinked mount point" >&2\n' +
+        '  exit 1\n' +
+        'fi\n' +
         'for _d in wdc wdd; do\n' +
         '  if [ -b "/dev/$_d" ] && [ "$(cat "/sys/block/$_d/ro" 2>/dev/null)" = "0" ]; then\n' +
         '    blockdev --flushbufs "/dev/$_d" 2>/dev/null || true\n' +
@@ -3093,23 +3843,48 @@ async function mountOpfsDrivesAfterPreboot() {
         'done\n' +
         'mkdir -p /data /home/user /mnt/local\n' +
         'if [ -b /dev/wdc ] && [ "$(cat /sys/block/wdc/ro 2>/dev/null)" = "0" ] && ! mountpoint -q /data; then\n' +
-        '  o=noatime,commit=1\n' +
+        '  o=noatime,nodelalloc,commit=1\n' +
         '  [ "$(cat /sys/class/block/wdc/queue/discard_max_bytes 2>/dev/null)" -gt 0 ] 2>/dev/null && o=$o,discard\n' +
-        '  mount -t ext4 -o "$o" /dev/wdc /data 2>/dev/null || mount -t ext4 /dev/wdc /data 2>/dev/null || true\n' +
+        '  mount -t ext4 -o "$o" /dev/wdc /data 2>/dev/null || mount -t ext4 -o noatime,commit=1 /dev/wdc /data 2>/dev/null || mount -t ext4 /dev/wdc /data 2>/dev/null || true\n' +
         'fi\n' +
         'if mountpoint -q /data; then\n' +
         '  [ -x /usr/bin/kwbox ] && /usr/bin/kwbox growfs /dev/wdc /data >/dev/null 2>&1 || true\n' +
+        '  if [ -L /data/workspace ] || [ -L /data/mix ] || [ -L /data/hex ] || [ -L /data/cache ] || [ -L /data/livebook ] || [ -L /data/livebook_home ]; then\n' +
+        '    echo "Refusing symlinked /data subdirectory" >&2\n' +
+        '    exit 1\n' +
+        '  fi\n' +
         '  mkdir -p /data/workspace /data/mix /data/hex /data/cache/pythonx /data/livebook /data/livebook_home\n' +
-        '  rm -rf /workspace && ln -sfn /data/workspace /workspace\n' +
+        '  if [ ! -f /data/hex/.livemd_seed_ok ]; then\n' +
+        '    if [ -d /opt/livemd/hex_home ]; then cp -a /opt/livemd/hex_home/. /data/hex/ 2>/dev/null || true; fi\n' +
+        '    sync 2>/dev/null || true\n' +
+        '    touch /data/hex/.livemd_seed_ok 2>/dev/null || true\n' +
+        '  fi\n' +
+        '  if [ ! -f /data/mix/.livemd_seed_ok ]; then\n' +
+        '    if [ -d /opt/livemd/mix_home ]; then cp -a /opt/livemd/mix_home/. /data/mix/ 2>/dev/null || true; fi\n' +
+        '    sync 2>/dev/null || true\n' +
+        '    touch /data/mix/.livemd_seed_ok 2>/dev/null || true\n' +
+        '  fi\n' +
+        '  if [ -L /workspace ]; then rm -f /workspace; elif [ -e /workspace ]; then rm -rf /workspace; fi\n' +
+        '  ln -sfn /data/workspace /workspace\n' +
         '  echo "OPFS_OK $(df -h /data | awk \'NR==2{print $2}\')"\n' +
         'else\n' +
-        '  mkdir -p /workspace /data/mix /data/hex /data/cache/pythonx /data/livebook /data/livebook_home\n' +
+        '  if [ -L /tmp/livemd_hex_home ] || [ -L /tmp/livemd_mix_home ]; then\n' +
+        '    echo "Refusing symlinked fallback cache directory" >&2\n' +
+        '    exit 1\n' +
+        '  fi\n' +
+        '  mkdir -p /workspace /data/mix /data/hex /data/cache/pythonx /data/livebook /data/livebook_home /tmp/livemd_hex_home /tmp/livemd_mix_home /tmp/livemd_cache/pythonx\n' +
+        '  if [ -d /opt/livemd/hex_home ] && [ ! -f /tmp/livemd_hex_home/.livemd_seed_ok ]; then\n' +
+        '    cp -a /opt/livemd/hex_home/. /tmp/livemd_hex_home/ 2>/dev/null && touch /tmp/livemd_hex_home/.livemd_seed_ok 2>/dev/null || true\n' +
+        '  fi\n' +
+        '  if [ -d /opt/livemd/mix_home ] && [ ! -f /tmp/livemd_mix_home/.livemd_seed_ok ]; then\n' +
+        '    cp -a /opt/livemd/mix_home/. /tmp/livemd_mix_home/ 2>/dev/null && touch /tmp/livemd_mix_home/.livemd_seed_ok 2>/dev/null || true\n' +
+        '  fi\n' +
         '  echo "TMPFS"\n' +
         'fi\n' +
         'if [ -b /dev/wdd ] && [ "$(cat /sys/block/wdd/ro 2>/dev/null)" = "0" ] && ! mountpoint -q /home/user; then\n' +
-        '  o=noatime,commit=1\n' +
+        '  o=noatime,nodelalloc,commit=1\n' +
         '  [ "$(cat /sys/class/block/wdd/queue/discard_max_bytes 2>/dev/null)" -gt 0 ] 2>/dev/null && o=$o,discard\n' +
-        '  mount -t ext4 -o "$o" /dev/wdd /home/user 2>/dev/null || mount -t ext4 /dev/wdd /home/user 2>/dev/null || true\n' +
+        '  mount -t ext4 -o "$o" /dev/wdd /home/user 2>/dev/null || mount -t ext4 -o noatime,commit=1 /dev/wdd /home/user 2>/dev/null || mount -t ext4 /dev/wdd /home/user 2>/dev/null || true\n' +
         'fi\n' +
         'if mountpoint -q /home/user; then\n' +
         '  [ -x /usr/bin/kwbox ] && /usr/bin/kwbox growfs /dev/wdd /home/user >/dev/null 2>&1 || true\n' +
@@ -3117,23 +3892,40 @@ async function mountOpfsDrivesAfterPreboot() {
         'else\n' +
         '  echo "PERSONAL_TMPFS"\n' +
         'fi\n' +
+        'if [ -L /home/user/imported ] || [ -L /home/user/.livebook ]; then\n' +
+        '  echo "Refusing symlinked /home/user subdirectory" >&2\n' +
+        '  exit 1\n' +
+        'fi\n' +
         'mkdir -p /home/user/imported /home/user/.livebook\n' +
         'if [ -L /workspace/my-files ] || [ ! -e /workspace/my-files ]; then ln -sfn /home/user /workspace/my-files; fi\n' +
-        'ln -sfn /home/user /my-files\n' +
+        'if [ -L /my-files ] || [ ! -e /my-files ]; then ln -sfn /home/user /my-files; fi\n' +
+        'if [ -f /home/user/welcome.livemd ]; then echo "WELCOME_EXISTS=1"; else echo "WELCOME_EXISTS=0"; fi\n' +
+        'if [ -x /usr/local/bin/llm-vsock-relay ] && (ss -tln 2>/dev/null | grep -q ":4098 " || grep -qi ":1002 " /proc/net/tcp 2>/dev/null); then echo "PKG_RELAY=1"; else echo "PKG_RELAY=0"; fi\n' +
         ENABLE_ZRAM_SWAP_CMD +
         PROTECT_LIVEBOOK_OOM_CMD,
+      "--",
+      entropyB64,
     ],
     { user: "root" }
   );
   if ((mnt.exitCode ?? mnt.code) !== 0) {
     throw new Error(`Post-restore drive mount failed (${mnt.stderr || mnt.stdout})`);
   }
-  const opfsMatch = (mnt.stdout || "").match(/OPFS_OK\s+(\S+)/);
+  const stdout = String(mnt.stdout || "");
+  const opfsMatch = stdout.match(/OPFS_OK\s+(\S+)/);
+  opfsDataMounted = Boolean(opfsMatch);
   metrics.storageState = opfsMatch ? `OPFS (${opfsMatch[1]})` : "Memory (/data)";
-  if (!parsePersonalDf(mnt.stdout)) {
+  if (!parsePersonalDf(stdout)) {
     metrics.personalPersistent = false;
     metrics.personalStorageState = "Memory (/home/user)";
   }
+  guestPkgRelayReady = stdout.includes("PKG_RELAY=1");
+  return {
+    kernelMixed: stdout.includes("KERNEL_MIXED=1"),
+    welcomeExists: stdout.includes("WELCOME_EXISTS=1"),
+    pkgRelayReady: guestPkgRelayReady,
+    dataMounted: opfsDataMounted,
+  };
 }
 
 async function registerHostBridge(targetVm) {
@@ -3290,75 +4082,78 @@ async function tryPublicPrebootRestore(manifest) {
   const tStart = performance.now();
   const targetCpus = pb.cpus || configuredCpus;
   const sessionEntropy = generateBrowserEntropyPayload();
+  const usePersistentStorage = trustStore.canUsePersistentStorage();
+
+  // Overlap streaming Wasm compile and warm OPFS cache probe
   const kernelModPromise = getCompiledKernelModule(manifest);
+  const opfsProbePromise =
+    usePersistentStorage && pb.rawSha256 && isOpfsSnapCacheSupported()
+      ? getCachedSnapPath("livebook", pb.rawSha256, pb.rawBytes || null)
+      : Promise.resolve(null);
+
   setBootHeadline("Loading pre-warmed Livebook snapshot...");
 
   let snapTier = "";
   let vmMs = 0;
   let warmUrlForPostPaint = null;
-  let rawBytesForPostPaint = null;
 
   try {
-    const compiledKernel = await kernelModPromise;
+    const [compiledKernel, opfsHit] = await Promise.all([kernelModPromise, opfsProbePromise]);
 
-    // Tier 1 (Warm OPFS): 0 network, 0 zstd, 0 main-thread RAM copy when worker OPFS restore is supported
-    if (pb.rawSha256 && isOpfsSnapCacheSupported()) {
-      const hit = await getCachedSnapPath("livebook", pb.rawSha256, pb.rawBytes || null);
-      if (hit) {
-        setBootHeadline("Restoring Livebook from local OPFS cache...");
-        const tVm = performance.now();
-        try {
-          vm = await createKernelWithOpfsRetry(
-            () =>
+    // Tier 1 (Warm OPFS) 0 network, 0 zstd, 0 main-thread RAM copy via worker SyncAccessHandle
+    if (opfsHit) {
+      setBootHeadline("Restoring Livebook from local OPFS cache...");
+      const tVm = performance.now();
+      try {
+        vm = await createKernelWithOpfsRetry(
+          () =>
+            buildKernelOptions({
+              manifest,
+              cpus: targetCpus,
+              restoreSnap: { kind: "opfs", path: opfsHit.path, sha256: pb.rawSha256 },
+              compiledKernel,
+            }),
+          2
+        );
+        vmMs = Math.round(performance.now() - tVm);
+        snapTier = "opfs-direct";
+      } catch (opfsErr) {
+        const isUnsupportedSpec =
+          opfsErr instanceof TypeError ||
+          /memory|unsupported restore/i.test(String(opfsErr?.message || ""));
+        if (isUnsupportedSpec) {
+          try {
+            const cachedBytes = await readOpfsCachedSnapBytesLegacy(opfsHit.path);
+            const actualSha = await sha256Hex(cachedBytes);
+            if (!hasKwsnMagic(cachedBytes) || actualSha !== pb.rawSha256.toLowerCase()) {
+              throw new Error("Corrupt cached OPFS snapshot SHA-256 mismatch");
+            }
+            vm = await createKernel(
               buildKernelOptions({
                 manifest,
                 cpus: targetCpus,
-                restoreSnap: { kind: "opfs", path: hit.path, sha256: pb.rawSha256 },
+                restoreSnap: cachedBytes,
                 compiledKernel,
-              }),
-            2
-          );
-          vmMs = Math.round(performance.now() - tVm);
-          snapTier = "opfs-direct";
-        } catch (opfsErr) {
-          const isUnsupportedSpec =
-            opfsErr instanceof TypeError ||
-            /memory|unsupported restore/i.test(String(opfsErr?.message || ""));
-          if (isUnsupportedSpec) {
-            try {
-              const cachedBytes = await readOpfsCachedSnapBytesLegacy(hit.path);
-              const actualSha = await sha256Hex(cachedBytes);
-              if (!hasKwsnMagic(cachedBytes) || actualSha !== pb.rawSha256.toLowerCase()) {
-                throw new Error("Corrupt cached OPFS snapshot SHA-256 mismatch");
-              }
-              const decoded = decodeSnapshot(cachedBytes);
-              vm = await createKernel(
-                buildKernelOptions({
-                  manifest,
-                  cpus: targetCpus,
-                  restoreSnap: decoded,
-                  compiledKernel,
-                })
-              );
-              vmMs = Math.round(performance.now() - tVm);
-              snapTier = "opfs-cached";
-            } catch (legacyErr) {
-              if (isCorruptSnapshotRestoreError(legacyErr)) {
-                await removeCachedSnap("livebook", pb.rawSha256, { expectedBytes: pb.rawBytes || null });
-              }
-              logBoot(`OPFS cache skipped (${legacyErr?.message || legacyErr}), falling back to network...`);
-            }
-          } else {
-            if (isCorruptSnapshotRestoreError(opfsErr)) {
+              })
+            );
+            vmMs = Math.round(performance.now() - tVm);
+            snapTier = "opfs-cached";
+          } catch (legacyErr) {
+            if (isCorruptSnapshotRestoreError(legacyErr)) {
               await removeCachedSnap("livebook", pb.rawSha256, { expectedBytes: pb.rawBytes || null });
             }
-            logBoot(`OPFS restore skipped (${opfsErr?.message || opfsErr}), falling back to network...`);
+            logBoot(`OPFS cache skipped (${legacyErr?.message || legacyErr}), falling back to network...`);
           }
+        } else {
+          if (isCorruptSnapshotRestoreError(opfsErr)) {
+            await removeCachedSnap("livebook", pb.rawSha256, { expectedBytes: pb.rawBytes || null });
+          }
+          logBoot(`OPFS restore skipped (${opfsErr?.message || opfsErr}), falling back to network...`);
         }
       }
     }
 
-    // Tier 2 (Cold Native Stream): Browser C++ Content-Encoding zstd/br streaming into unkernel worker
+    // Tier 2 (Cold Native Stream) Browser C++ Content-Encoding zstd/br streaming into unkernel worker
     if (!vm && pb.rawSha256) {
       const nativeUrl = resolveNativePrebootUrl(pb, RUNTIME_CONFIG.manifestUrl);
       if (nativeUrl) {
@@ -3377,7 +4172,7 @@ async function tryPublicPrebootRestore(manifest) {
           );
           vmMs = Math.round(performance.now() - tVm);
           snapTier = "http-native-stream";
-          if (isOpfsSnapCacheSupported()) {
+          if (usePersistentStorage && isOpfsSnapCacheSupported()) {
             warmUrlForPostPaint = nativeUrl;
           }
         } catch (urlErr) {
@@ -3386,7 +4181,8 @@ async function tryPublicPrebootRestore(manifest) {
       }
     }
 
-    // Tier 3 (Off-Main-Thread zstd_worker.js Fallback): SHA-256 verified fetch + worker decompress
+    // Tier 3 (Off-Main-Thread zstd_worker.js Fallback) SHA-256 verified fetch + worker decompress
+    // Zero 2 GiB main-thread spike by writing OPFS first while holding rawBytes, then transferring raw Uint8Array to worker
     if (!vm) {
       if (!pb.url || !pb.sha256) {
         throw new Error("Missing fallback zstd preboot snapshot metadata");
@@ -3414,12 +4210,21 @@ async function tryPublicPrebootRestore(manifest) {
 
       setBootHeadline("Decompressing snapshot off main thread...");
       const tDec = performance.now();
-      const { bytes: rawBytes } = await decompressZstdOffMainThread(zstBytes, {
+      let { bytes: rawBytes } = await decompressZstdOffMainThread(zstBytes, {
         expectedCompressedSha256: pb.sha256,
         expectedRawSha256: pb.rawSha256 || null,
       });
-      const decoded = decodeSnapshot(rawBytes);
       logBoot(`Decompressed snapshot in ${Math.round(performance.now() - tDec)} ms`);
+
+      if (usePersistentStorage && pb.rawSha256 && isOpfsSnapCacheSupported()) {
+        const activeShas = collectActiveManifestSnapShas(manifest);
+        await writeCachedSnap("livebook", pb.rawSha256, rawBytes, {
+          expectedBytes: pb.rawBytes || null,
+          activeShas,
+          onLog: logBoot,
+          preverifiedSha256: pb.rawSha256,
+        }).catch(() => false);
+      }
 
       setBootHeadline("Restoring Livebook runtime...");
       const tVm = performance.now();
@@ -3427,33 +4232,34 @@ async function tryPublicPrebootRestore(manifest) {
         buildKernelOptions({
           manifest,
           cpus: targetCpus,
-          restoreSnap: decoded,
+          restoreSnap: rawBytes,
           compiledKernel,
         })
       );
+      rawBytes = null;
       vmMs = Math.round(performance.now() - tVm);
       snapTier = "zstd-worker";
-      if (pb.rawSha256 && isOpfsSnapCacheSupported()) {
-        rawBytesForPostPaint = rawBytes;
-      }
     }
 
-    await mountOpfsDrivesAfterPreboot();
+    // Single merged post-preboot vm.exec (OPFS mount, .livemd_seed_ok, welcome check, pkg relay, /dev/urandom mix)
+    const postSetup = await mountOpfsDrivesAfterPreboot(sessionEntropy);
     vmReady = true;
     metrics.cpus = vm.stats()?.cpus || configuredCpus;
     inspectAndSyncTempStorageBanner(vm);
 
     attachHostPkgProxy(vm);
-    void checkGuestPkgRelayAvailable(vm);
     aiAssistant?.syncVmBridge?.();
 
-    const hasWelcome = await vm.exec("test", ["-f", WELCOME_PATH], { user: "root" });
-    if ((hasWelcome.exitCode ?? hasWelcome.code) !== 0) {
-      await hostWriteFileBytes(WELCOME_PATH, new TextEncoder().encode(WELCOME_LIVEMD));
+    if (!postSetup.welcomeExists) {
+      await hostWriteFileBytes(WELCOME_PATH, new TextEncoder().encode(WELCOME_LIVEMD), {
+        allowLocalMount: false,
+      });
     }
 
-    // P0-3: Reseed kernel /dev/urandom + BEAM :rand + LivebookWeb.Endpoint secret_key_base BEFORE iframe mount
-    await runPrePaintEntropyReseed(vm, sessionEntropy);
+    // P0-3 Fail-closed BEAM :rand + LivebookWeb.Endpoint secret_key_base + cookie rotation BEFORE iframe mount
+    await runPrePaintEntropyReseed(vm, sessionEntropy, {
+      kernelAlreadyMixed: postSetup.kernelMixed,
+    });
 
     await registerHostBridge(vm);
     await waitForLivebookHealth(12000);
@@ -3469,6 +4275,7 @@ async function tryPublicPrebootRestore(manifest) {
     broadcastHostState();
 
     const paintPromise = await openInitialNotebookOrHome();
+    preloadSecondaryModulesInBackground();
     if (warmUrlForPostPaint && pb.rawSha256) {
       scheduleBackgroundOpfsCacheFromUrl(
         "livebook",
@@ -3477,20 +4284,12 @@ async function tryPublicPrebootRestore(manifest) {
         pb.rawBytes || null,
         paintPromise
       );
-    } else if (rawBytesForPostPaint && pb.rawSha256) {
-      const activeShas = collectActiveManifestSnapShas(manifest);
-      const bytesToCache = rawBytesForPostPaint;
-      rawBytesForPostPaint = null;
-      Promise.resolve(paintPromise)
-        .then(() =>
-          writeCachedSnap("livebook", pb.rawSha256, bytesToCache, {
-            expectedBytes: pb.rawBytes || null,
-            activeShas,
-            onLog: logBoot,
-            preverifiedSha256: pb.rawSha256,
-          })
-        )
-        .catch(() => {});
+    }
+    if (usePersistentStorage && typeof scheduleIdleQuotaSweep === "function") {
+      scheduleIdleQuotaSweep({
+        activeFileName: pb.rawSha256 ? `livebook-${pb.rawSha256.toLowerCase()}.kwsnap` : null,
+        onLog: logBoot,
+      });
     }
 
     startMaintenanceTimers();
@@ -3543,11 +4342,25 @@ async function startAsHost({ fresh = false } = {}) {
   setTopStatus("busy", "Booting VM...");
   updateRoleLabels();
 
-  const [support, appVer] = await Promise.all([checkSupport(), fetchAppVersion()]);
-  if (appVer?.appVersion) {
-    runningAppVersion = appVer.appVersion;
-    appVersionLoaded = true;
-  }
+  // Move /version.json fetch off the critical boot path (non-blocking background check)
+  void fetchAppVersion()
+    .then((appVer) => {
+      if (appVer?.appVersion) {
+        runningAppVersion = appVer.appVersion;
+        appVersionLoaded = true;
+      }
+    })
+    .catch(() => {});
+
+  const allowedOrigins = getAllowedManifestOrigins();
+  const supportPromise = prefetchedSupportPromise || checkSupport();
+  const manifestPromise =
+    prefetchedManifestPromise ||
+    fetchImageManifest(RUNTIME_CONFIG.manifestUrl, 4500, { allowedOrigins });
+  prefetchedSupportPromise = null;
+  prefetchedManifestPromise = null;
+
+  const support = await supportPromise;
   if (!support.ok) {
     setTopStatus("error", "Unsupported browser");
     setBootHeadline("This browser does not support WebAssembly JSPI.");
@@ -3555,11 +4368,11 @@ async function startAsHost({ fresh = false } = {}) {
     return;
   }
 
-  const freshRequested = fresh || consumeFreshBootOnce();
-  const allowedOrigins = getAllowedManifestOrigins();
+  const usePersistentStorage = trustStore.canUsePersistentStorage();
+  const freshRequested = fresh || consumeFreshBootOnce() || !usePersistentStorage;
 
-  // 1. Try resuming a single saved VM snapshot if compatible
-  if (!freshRequested) {
+  // 1. Try resuming a single saved VM snapshot if compatible (zero main-thread snapshot decode spike)
+  if (!freshRequested && usePersistentStorage) {
     const saved = await loadVmSession();
     const canResume =
       saved?.meta?.version === 1 &&
@@ -3589,10 +4402,13 @@ async function startAsHost({ fresh = false } = {}) {
             if (!resumeBytes || resumeBytes.byteLength === 0) {
               throw new Error("Saved session buffer unavailable for retry");
             }
+            const rawSnapBytes =
+              resumeBytes instanceof Uint8Array ? resumeBytes : new Uint8Array(resumeBytes);
+            resumeBytes = null;
             return buildKernelOptions({
               manifest: activeManifest,
               cpus: saved.meta.cpus || configuredCpus,
-              restoreSnap: decodeSnapshot(resumeBytes),
+              restoreSnap: rawSnapBytes,
               compiledKernel,
               includePostgres: includeSavedPg,
             });
@@ -3623,6 +4439,7 @@ async function startAsHost({ fresh = false } = {}) {
         setTopStatus("ready", `Host, ${metrics.cpus} vCPUs`);
         broadcastHostState();
         await openInitialNotebookOrHome({ resumedPersonalSnapshot: true });
+        preloadSecondaryModulesInBackground();
         showToast("Session resumed", `Restored snapshot from ${formatRelativeAge(saved.meta.savedAt)}.`);
         startMaintenanceTimers();
         return;
@@ -3636,12 +4453,12 @@ async function startAsHost({ fresh = false } = {}) {
     }
   }
 
-  // 2. Fetch manifest and try 3-tier public pre-warmed snapshot restore
-  const fetchedManifest = await fetchImageManifest(RUNTIME_CONFIG.manifestUrl, 4500, { allowedOrigins });
-  const pinned = getPinnedManifest({ allowedOrigins });
+  // 2. Await overlapped manifest fetch and try 3-tier public pre-warmed snapshot restore
+  const fetchedManifest = await manifestPromise;
+  const pinned = trustStore.isSandboxOrigin ? null : getPinnedManifest({ allowedOrigins });
   let candidateManifest = fetchedManifest || pinned || buildFallbackManifest(RUNTIME_CONFIG);
   if (!validateManifestOrigins(candidateManifest, allowedOrigins).ok) {
-    setPinnedManifest(null);
+    if (!trustStore.isSandboxOrigin) setPinnedManifest(null);
     candidateManifest = buildFallbackManifest(RUNTIME_CONFIG);
     if (!validateManifestOrigins(candidateManifest, allowedOrigins).ok) {
       setTopStatus("error", "Manifest blocked");
@@ -3650,7 +4467,9 @@ async function startAsHost({ fresh = false } = {}) {
     }
   }
   activeManifest = candidateManifest;
-  setPinnedManifest(activeManifest);
+  if (!trustStore.isSandboxOrigin) {
+    setPinnedManifest(activeManifest);
+  }
 
   if (await tryPublicPrebootRestore(activeManifest)) {
     return;
@@ -3684,37 +4503,60 @@ async function startAsHost({ fresh = false } = {}) {
   // Mount /opt/livemd (EROFS /dev/wdb), /data (4 GiB OPFS /dev/wdc), and /home/user (8..32 GiB OPFS /dev/wdd)
   setBootHeadline("Mounting Elixir, Livebook, Pythonx, and OPFS drives...");
   const tMnt = performance.now();
+  const coldEntropy = generateBrowserEntropyPayload();
   const mnt = await vm.exec(
     "sh",
     [
       "-c",
       'set -e\n' +
+        'if [ -n "$1" ] && [ -w /dev/urandom ]; then printf \'%s\' "$1" | base64 -d > /dev/urandom 2>/dev/null || true; fi\n' +
+        'if [ -L /opt/livemd ] || [ -L /data ] || [ -L /home/user ] || [ -L /mnt/local ]; then\n' +
+        '  echo "Refusing symlinked mount point" >&2\n' +
+        '  exit 1\n' +
+        'fi\n' +
         'mkdir -p /opt/livemd /data /home/user /mnt/local\n' +
         'mountpoint -q /opt/livemd || mount -t erofs -o ro /dev/wdb /opt/livemd\n' +
         'if [ -b /dev/wdc ] && [ "$(cat /sys/block/wdc/ro 2>/dev/null)" = "0" ]; then\n' +
         '  if ! mountpoint -q /data; then\n' +
-        '    o=noatime,commit=1\n' +
+        '    o=noatime,nodelalloc,commit=1\n' +
         '    [ "$(cat /sys/class/block/wdc/queue/discard_max_bytes 2>/dev/null)" -gt 0 ] 2>/dev/null && o=$o,discard\n' +
-        '    mount -t ext4 -o "$o" /dev/wdc /data 2>/dev/null || mount -t ext4 /dev/wdc /data 2>/dev/null || true\n' +
+        '    mount -t ext4 -o "$o" /dev/wdc /data 2>/dev/null || mount -t ext4 -o noatime,commit=1 /dev/wdc /data 2>/dev/null || mount -t ext4 /dev/wdc /data 2>/dev/null || true\n' +
         '  fi\n' +
         '  if mountpoint -q /data; then\n' +
         '    [ -x /usr/bin/kwbox ] && /usr/bin/kwbox growfs /dev/wdc /data >/dev/null 2>&1 || true\n' +
+        '    if [ -L /data/workspace ] || [ -L /data/mix ] || [ -L /data/hex ] || [ -L /data/cache ] || [ -L /data/livebook ] || [ -L /data/livebook_home ]; then\n' +
+        '      echo "Refusing symlinked /data subdirectory" >&2\n' +
+        '      exit 1\n' +
+        '    fi\n' +
         '    mkdir -p /data/workspace /data/mix /data/hex /data/cache/pythonx /data/livebook /data/livebook_home\n' +
-        '    rm -rf /workspace && ln -sfn /data/workspace /workspace\n' +
+        '    if [ ! -f /data/hex/.livemd_seed_ok ]; then\n' +
+        '      if [ -d /opt/livemd/hex_home ]; then cp -a /opt/livemd/hex_home/. /data/hex/ 2>/dev/null || true; fi\n' +
+        '      sync 2>/dev/null || true\n' +
+        '      touch /data/hex/.livemd_seed_ok 2>/dev/null || true\n' +
+        '    fi\n' +
+        '    if [ ! -f /data/mix/.livemd_seed_ok ]; then\n' +
+        '      if [ -d /opt/livemd/mix_home ]; then cp -a /opt/livemd/mix_home/. /data/mix/ 2>/dev/null || true; fi\n' +
+        '      sync 2>/dev/null || true\n' +
+        '      touch /data/mix/.livemd_seed_ok 2>/dev/null || true\n' +
+        '    fi\n' +
+        '    if [ -L /workspace ]; then rm -f /workspace; elif [ -e /workspace ]; then rm -rf /workspace; fi\n' +
+        '    ln -sfn /data/workspace /workspace\n' +
         '    echo "OPFS_OK $(df -h /data | awk \'NR==2{print $2}\')"\n' +
         '  else\n' +
-        '    mkdir -p /workspace /data/mix /data/hex /data/cache/pythonx /data/livebook /data/livebook_home\n' +
+        '    if [ -L /tmp/livemd_hex_home ] || [ -L /tmp/livemd_mix_home ]; then exit 1; fi\n' +
+        '    mkdir -p /workspace /data/mix /data/hex /data/cache/pythonx /data/livebook /data/livebook_home /tmp/livemd_hex_home /tmp/livemd_mix_home /tmp/livemd_cache/pythonx\n' +
         '    echo "TMPFS"\n' +
         '  fi\n' +
         'else\n' +
-        '  mkdir -p /workspace /data/mix /data/hex /data/cache/pythonx /data/livebook /data/livebook_home\n' +
+        '  if [ -L /tmp/livemd_hex_home ] || [ -L /tmp/livemd_mix_home ]; then exit 1; fi\n' +
+        '  mkdir -p /workspace /data/mix /data/hex /data/cache/pythonx /data/livebook /data/livebook_home /tmp/livemd_hex_home /tmp/livemd_mix_home /tmp/livemd_cache/pythonx\n' +
         '  echo "TMPFS"\n' +
         'fi\n' +
         'if [ -b /dev/wdd ] && [ "$(cat /sys/block/wdd/ro 2>/dev/null)" = "0" ]; then\n' +
         '  if ! mountpoint -q /home/user; then\n' +
-        '    o=noatime,commit=1\n' +
+        '    o=noatime,nodelalloc,commit=1\n' +
         '    [ "$(cat /sys/class/block/wdd/queue/discard_max_bytes 2>/dev/null)" -gt 0 ] 2>/dev/null && o=$o,discard\n' +
-        '    mount -t ext4 -o "$o" /dev/wdd /home/user 2>/dev/null || mount -t ext4 /dev/wdd /home/user 2>/dev/null || true\n' +
+        '    mount -t ext4 -o "$o" /dev/wdd /home/user 2>/dev/null || mount -t ext4 -o noatime,commit=1 /dev/wdd /home/user 2>/dev/null || mount -t ext4 /dev/wdd /home/user 2>/dev/null || true\n' +
         '  fi\n' +
         '  if mountpoint -q /home/user; then\n' +
         '    [ -x /usr/bin/kwbox ] && /usr/bin/kwbox growfs /dev/wdd /home/user >/dev/null 2>&1 || true\n' +
@@ -3725,15 +4567,20 @@ async function startAsHost({ fresh = false } = {}) {
         'else\n' +
         '  echo "PERSONAL_TMPFS"\n' +
         'fi\n' +
+        'if [ -L /home/user/imported ] || [ -L /home/user/.livebook ]; then\n' +
+        '  echo "Refusing symlinked /home/user subdirectory" >&2\n' +
+        '  exit 1\n' +
+        'fi\n' +
         'mkdir -p /home/user/imported /home/user/.livebook\n' +
         'if [ -L /workspace/my-files ] || [ ! -e /workspace/my-files ]; then ln -sfn /home/user /workspace/my-files; fi\n' +
-        'ln -sfn /home/user /my-files\n' +
+        'if [ -L /my-files ] || [ ! -e /my-files ]; then ln -sfn /home/user /my-files; fi\n' +
+        'if [ -f /home/user/welcome.livemd ]; then echo "WELCOME_EXISTS=1"; else echo "WELCOME_EXISTS=0"; fi\n' +
         'cat > /etc/profile.d/livemd.sh <<\'EOF\'\n' +
         'export PATH="/opt/livemd/bin:/opt/livemd/elixir/bin:/opt/livemd/erlang/bin:/opt/livemd/python/bin:/opt/postgres/bin:/run/kw/bin:$PATH"\n' +
-        'export ELIXIR_ERL_OPTIONS="+fnu"\n' +
+        `export ELIXIR_ERL_OPTIONS="${BEAM_ERL_OPTIONS}"\n` +
+        `export ERL_COMPILER_OPTIONS="${DEV_ERL_COMPILER_OPTIONS}"\n` +
         'export ERL_LIBS="/opt/livemd/apps"\n' +
-        'export MIX_HOME="/data/mix"\n' +
-        'export HEX_HOME="/data/hex"\n' +
+        HEX_MIX_FALLBACK_SH +
         'export XDG_CACHE_HOME="/data/cache"\n' +
         'export PYTHONX_CACHE_DIR="/data/cache/pythonx"\n' +
         'export PYTHONX_DL_PATH="/opt/livemd/python/lib/libpython3.13.so"\n' +
@@ -3744,6 +4591,8 @@ async function startAsHost({ fresh = false } = {}) {
         'fi\n' +
         'EOF\n' +
         ENABLE_ZRAM_SWAP_CMD,
+      "--",
+      coldEntropy.entropyB64 || "",
     ],
     { user: "root" }
   );
@@ -3756,9 +4605,11 @@ async function startAsHost({ fresh = false } = {}) {
   }
 
   vmReady = true;
-  const opfsMatch = (mnt.stdout || "").match(/OPFS_OK\s+(\S+)/);
+  const mntStdout = String(mnt.stdout || "");
+  const opfsMatch = mntStdout.match(/OPFS_OK\s+(\S+)/);
+  opfsDataMounted = Boolean(opfsMatch);
   metrics.storageState = opfsMatch ? `OPFS (${opfsMatch[1]})` : "Memory (/data)";
-  if (!parsePersonalDf(mnt.stdout)) {
+  if (!parsePersonalDf(mntStdout)) {
     metrics.personalPersistent = false;
     metrics.personalStorageState = "Memory (/home/user)";
   }
@@ -3773,22 +4624,11 @@ async function startAsHost({ fresh = false } = {}) {
   await checkGuestPkgRelayAvailable(vm);
   aiAssistant?.syncVmBridge?.();
 
-  // Mix browser CSPRNG entropy into /dev/urandom on cold boot as well
-  const coldEntropy = generateBrowserEntropyPayload();
-  if (coldEntropy.entropyB64) {
-    await vm
-      .exec(
-        "sh",
-        ["-c", 'if [ -w /dev/urandom ]; then printf \'%s\' "$1" | base64 -d > /dev/urandom 2>/dev/null || true; fi', "--", coldEntropy.entropyB64],
-        { user: "root" }
-      )
-      .catch(() => {});
-  }
-
   // Seed welcome.livemd ONCE if not present on the user's personal drive
-  const hasWelcome = await vm.exec("test", ["-f", WELCOME_PATH], { user: "root" });
-  if ((hasWelcome.exitCode ?? hasWelcome.code) !== 0) {
-    await hostWriteFileBytes(WELCOME_PATH, new TextEncoder().encode(WELCOME_LIVEMD));
+  if (!mntStdout.includes("WELCOME_EXISTS=1")) {
+    await hostWriteFileBytes(WELCOME_PATH, new TextEncoder().encode(WELCOME_LIVEMD), {
+      allowLocalMount: false,
+    });
   }
 
   // Register multi-tab Service Worker bridge
@@ -3817,6 +4657,7 @@ async function startAsHost({ fresh = false } = {}) {
   broadcastHostState();
 
   await openInitialNotebookOrHome();
+  preloadSecondaryModulesInBackground();
   startMaintenanceTimers();
   setTimeout(() => checkForUpdatesNow(false), 3000);
 }
@@ -3933,7 +4774,7 @@ async function transitionToPeerAfterRelinquish() {
   $("boot-screen").style.display = "flex";
   $("iframe-host").style.display = "none";
   livebookIframe = null;
-  bootLogs = [];
+  clearBootLogs();
   showToast("VM moved to another tab", "This tab is now connected as a Shared Peer Tab.", { durationMs: 4000 });
   await new Promise((r) => setTimeout(r, 350));
   queueStandbyHostFailover();
@@ -4180,7 +5021,7 @@ function queueStandbyHostFailover() {
       $("boot-screen").style.display = "flex";
       $("iframe-host").style.display = "none";
       livebookIframe = null;
-      bootLogs = [];
+      clearBootLogs();
       startAsHost({ fresh: false });
     });
   });
@@ -4207,6 +5048,13 @@ if (cluster) {
 }
 
 async function electTabRoleAndBoot() {
+  // Overlap Service Worker registration, browser support check, and manifest fetch
+  const allowedOrigins = getAllowedManifestOrigins();
+  prefetchedSupportPromise = checkSupport();
+  prefetchedManifestPromise = fetchImageManifest(RUNTIME_CONFIG.manifestUrl, 4500, {
+    allowedOrigins,
+  }).catch(() => null);
+
   try {
     await ensureServiceWorkerReady("/sw.js");
     attachSwOpfsHandoffListener();
@@ -4301,11 +5149,18 @@ function getCurrentLivebookRoute() {
 }
 
 function persistUiState() {
-  if (tabRole !== "host") return;
+  if (tabRole !== "host" || !trustStore.canUsePersistentStorage()) return;
   saveUiState({ lastRoute: getCurrentLivebookRoute() });
 }
 
 async function suspendSession() {
+  if (!trustStore.canUsePersistentStorage()) {
+    showToast(
+      "Sandbox mode active",
+      "Session snapshots cannot be persisted in isolated sandbox mode."
+    );
+    return;
+  }
   if (tabRole !== "host" || !vm || !vmReady || suspendInProgress) {
     if (tabRole === "peer") {
       showToast("Host tab action", "Switch to the Host tab to suspend the shared Linux VM.");
@@ -4324,7 +5179,7 @@ async function suspendSession() {
     let savedMeta = null;
     await vm.snapshot({
       commit: async (snap, signal) => {
-        const encoded = encodeSnapshot(snap);
+        const encoded = encodeSnapshot(snap, { format: "kwsnap3", compression: "lz4" });
         const meta = {
           version: 1,
           cpus: metrics.cpus,
@@ -4370,7 +5225,7 @@ async function suspendSession() {
               $("boot-screen").style.display = "flex";
               $("iframe-host").style.display = "none";
               livebookIframe = null;
-              bootLogs = [];
+              clearBootLogs();
               startAsHost({ fresh: true });
             },
           },
@@ -4382,7 +5237,7 @@ async function suspendSession() {
               $("boot-screen").style.display = "flex";
               $("iframe-host").style.display = "none";
               livebookIframe = null;
-              bootLogs = [];
+              clearBootLogs();
               startAsHost({ fresh: false });
             },
           },
@@ -4419,7 +5274,7 @@ async function rebootVm() {
   $("boot-screen").style.display = "flex";
   $("iframe-host").style.display = "none";
   livebookIframe = null;
-  bootLogs = [];
+  clearBootLogs();
   await startAsHost({ fresh: true });
 }
 
@@ -4636,6 +5491,14 @@ function renderMountModalState() {
   const pickerBox = $("mount-picker-box");
   const msg = $("mount-modal-msg");
   const btnPick = $("btn-mount-pick");
+  const btnFilesMount = $("btn-files-mount");
+  if (btnFilesMount) {
+    const allowed = trustStore.canMountLocalFolder();
+    btnFilesMount.disabled = !allowed;
+    btnFilesMount.title = allowed
+      ? "Mount a local folder from your computer into /mnt/local"
+      : trustStore.getSandboxUiCopy().mountLockedTitle;
+  }
   if (!activeBox || !pickerBox) return;
 
   if (msg) msg.textContent = "";
@@ -4653,7 +5516,10 @@ function renderMountModalState() {
     b.classList.toggle("active", b.dataset.mode === selectedMountMode);
   });
 
-  if (tabRole !== "host") {
+  if (!trustStore.canMountLocalFolder()) {
+    if (msg) msg.textContent = trustStore.getSandboxUiCopy().mountLockedTitle;
+    if (btnPick) btnPick.disabled = true;
+  } else if (tabRole !== "host") {
     if (msg) msg.textContent = "Switch to the Host tab to mount a local folder.";
     if (btnPick) btnPick.disabled = true;
   } else if (typeof window.showDirectoryPicker !== "function") {
@@ -4668,6 +5534,10 @@ function renderMountModalState() {
 }
 
 async function pickAndMountLocalFolder() {
+  if (!trustStore.canMountLocalFolder()) {
+    renderMountModalState();
+    return;
+  }
   if (tabRole !== "host" || !vm || !vmReady) return;
   if (typeof window.showDirectoryPicker !== "function") {
     renderMountModalState();
@@ -4695,9 +5565,20 @@ async function pickAndMountLocalFolder() {
     if (activeLocalMount) {
       await unmountLocalFolder(true);
     }
-    await vm.exec("mkdir", ["-p", LOCAL_MOUNT_ROOT], { user: "root" });
+    const { browserFs } = await getBrowserFsMod();
+    await vm.exec(
+      "sh",
+      ["-c", 'set -e; if [ -L /mnt ] || [ -L /mnt/local ]; then echo "Refusing symlinked mount dir" >&2; exit 1; fi; mkdir -p /mnt/local'],
+      { user: "root" }
+    );
     const mountHandle = await vm.mount(LOCAL_MOUNT_ROOT, browserFs(dirHandle, { readOnly }), { readOnly });
-    await vm.exec("ln", ["-sfn", LOCAL_MOUNT_ROOT, "/home/user/local"], { user: "root" }).catch(() => {});
+    await vm
+      .exec(
+        "sh",
+        ["-c", 'if [ ! -L /home/user ] && ([ -L /home/user/local ] || [ ! -e /home/user/local ]); then ln -sfn /mnt/local /home/user/local; fi'],
+        { user: "root" }
+      )
+      .catch(() => {});
     activeLocalMount = {
       mountHandle,
       dirHandle,
@@ -4774,11 +5655,11 @@ async function wipePersonalDriveCompletely() {
     console.warn("[resetDataDisk livemd_drive]", err);
   }
   configuredDriveGiB = 8;
-  localStorage.setItem("livemd_drive_gib", "8");
+  writeSafePref("livemd_drive_gib", "8");
   $("boot-screen").style.display = "flex";
   $("iframe-host").style.display = "none";
   livebookIframe = null;
-  bootLogs = [];
+  clearBootLogs();
   showToast("Personal drive wiped", "OPFS personal drive was reset cleanly. Rebooting...", { durationMs: 4000 });
   await startAsHost({ fresh: true });
 }
@@ -4790,27 +5671,44 @@ function openBackupModal(mode) {
 
   if (mode === "export") {
     $("modal-backup-title").textContent = "Export Personal Drive (/home/user)";
-    body.innerHTML = `
-      <p class="field-hint">
-        Packages all notebooks, files, and Livebook Hubs/Secrets (<code>.livebook</code>) in <code>/home/user</code> into a portable backup file.
-      </p>
-      <label class="field-label" for="inp-exp-pass">Optional AES-256-GCM passphrase (leave blank for plain .tar.gz)</label>
-      <input id="inp-exp-pass" type="password" autocomplete="new-password" placeholder="Optional passphrase to encrypt backup" />
-      <div id="backup-modal-msg" class="modal-msg"></div>
-      <div class="inline-actions" style="justify-content:flex-end;margin-top:6px;">
-        <button id="btn-exp-go" class="btn primary" type="button">Download Backup</button>
-      </div>
-    `;
-    const btn = body.querySelector("#btn-exp-go");
+    const passInput = el("input", {
+      id: "inp-exp-pass",
+      type: "password",
+      autocomplete: "new-password",
+      placeholder: "Optional passphrase to encrypt backup",
+    });
+    const msg = el("div", { id: "backup-modal-msg", className: "modal-msg" });
+    const btn = el("button", { id: "btn-exp-go", className: "btn primary", type: "button" }, "Download Backup");
+    body.replaceChildren(
+      el(
+        "p",
+        { className: "field-hint" },
+        "Packages all notebooks, files, and Livebook Hubs/Secrets (",
+        el("code", null, ".livebook"),
+        ") in ",
+        el("code", null, "/home/user"),
+        " into a portable backup file."
+      ),
+      el(
+        "label",
+        { className: "field-label", for: "inp-exp-pass" },
+        "Optional AES-256-GCM passphrase (leave blank for plain .tar.gz)"
+      ),
+      passInput,
+      msg,
+      el("div", { className: "inline-actions", style: "justify-content:flex-end;margin-top:6px;" }, btn)
+    );
     btn.addEventListener("click", async () => {
-      const pass = body.querySelector("#inp-exp-pass").value;
-      const msg = body.querySelector("#backup-modal-msg");
+      const pass = passInput.value;
       btn.disabled = true;
       btn.textContent = "Packing...";
       msg.textContent = "";
       backupInProgress = true;
       try {
-        const tarRaw = await callHostRpc("exportDriveTar");
+        const [{ triggerDownload }, tarRaw] = await Promise.all([
+          getExportImportMod(),
+          callHostRpc("exportDriveTar"),
+        ]);
         let outBytes = tarRaw instanceof Uint8Array ? tarRaw : new Uint8Array(tarRaw);
         const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, "");
         let filename = `livemd-drive-${stamp}.tar.gz`;
@@ -4835,26 +5733,44 @@ function openBackupModal(mode) {
 
   if (mode === "import") {
     $("modal-backup-title").textContent = "Import Personal Drive Backup";
-    body.innerHTML = `
-      <p class="field-hint">
-        Restore a <code>.tar.gz</code> or AES-256 encrypted <code>.livemd-backup.enc</code> archive directly into <code>/home/user</code>.
-      </p>
-      <input id="inp-imp-file" type="file" accept=".gz,.tgz,.enc" />
-      <div id="imp-pass-wrap" style="display:none;margin-top:8px;">
-        <label class="field-label" for="inp-imp-pass">Backup passphrase (AES-256-GCM)</label>
-        <input id="inp-imp-pass" type="password" autocomplete="current-password" placeholder="Enter passphrase to decrypt" />
-      </div>
-      <div id="backup-modal-msg" class="modal-msg"></div>
-      <div class="inline-actions" style="justify-content:flex-end;margin-top:6px;">
-        <button id="btn-imp-go" class="btn primary" type="button" disabled>Restore Backup</button>
-      </div>
-    `;
+    const fileInp = el("input", { id: "inp-imp-file", type: "file", accept: ".gz,.tgz,.enc" });
+    const passInput = el("input", {
+      id: "inp-imp-pass",
+      type: "password",
+      autocomplete: "current-password",
+      placeholder: "Enter passphrase to decrypt",
+    });
+    const passWrap = el(
+      "div",
+      { id: "imp-pass-wrap", style: "display:none;margin-top:8px;" },
+      el("label", { className: "field-label", for: "inp-imp-pass" }, "Backup passphrase (AES-256-GCM)"),
+      passInput
+    );
+    const msg = el("div", { id: "backup-modal-msg", className: "modal-msg" });
+    const btn = el(
+      "button",
+      { id: "btn-imp-go", className: "btn primary", type: "button", disabled: true },
+      "Restore Backup"
+    );
+    body.replaceChildren(
+      el(
+        "p",
+        { className: "field-hint" },
+        "Restore a ",
+        el("code", null, ".tar.gz"),
+        " or AES-256 encrypted ",
+        el("code", null, ".livemd-backup.enc"),
+        " archive directly into ",
+        el("code", null, "/home/user"),
+        "."
+      ),
+      fileInp,
+      passWrap,
+      msg,
+      el("div", { className: "inline-actions", style: "justify-content:flex-end;margin-top:6px;" }, btn)
+    );
     let loadedBytes = null;
     let encrypted = false;
-    const fileInp = body.querySelector("#inp-imp-file");
-    const passWrap = body.querySelector("#imp-pass-wrap");
-    const btn = body.querySelector("#btn-imp-go");
-    const msg = body.querySelector("#backup-modal-msg");
 
     fileInp.addEventListener("change", async () => {
       const f = fileInp.files?.[0];
@@ -4875,7 +5791,7 @@ function openBackupModal(mode) {
       try {
         let tarBytes = loadedBytes;
         if (encrypted) {
-          const pass = body.querySelector("#inp-imp-pass").value;
+          const pass = passInput.value;
           if (!pass) throw new Error("Please enter the backup passphrase.");
           tarBytes = await decryptBackupBytes(loadedBytes, pass);
         }
@@ -4899,18 +5815,30 @@ function openBackupModal(mode) {
 
   if (mode === "wipe") {
     $("modal-backup-title").textContent = "Wipe Personal Drive";
-    body.innerHTML = `
-      <p class="field-hint">
-        This permanently erases the OPFS personal drive (<code>/home/user</code>, including all saved notebooks, datasets, and Livebook Hubs/Secrets) from this browser and reboots with a clean drive.
-      </p>
-      <p class="field-hint">Export a backup first if you want to keep your files.</p>
-      <div class="inline-actions" style="justify-content:flex-end;margin-top:8px;">
-        <button id="btn-wipe-cancel" class="btn subtle" type="button">Cancel</button>
-        <button id="btn-wipe-confirm" class="btn danger" type="button">Wipe and Reset Drive</button>
-      </div>
-    `;
-    body.querySelector("#btn-wipe-cancel").addEventListener("click", () => (modal.hidden = true));
-    body.querySelector("#btn-wipe-confirm").addEventListener("click", () => {
+    const cancelBtn = el("button", { id: "btn-wipe-cancel", className: "btn subtle", type: "button" }, "Cancel");
+    const confirmBtn = el(
+      "button",
+      { id: "btn-wipe-confirm", className: "btn danger", type: "button" },
+      "Wipe and Reset Drive"
+    );
+    body.replaceChildren(
+      el(
+        "p",
+        { className: "field-hint" },
+        "This permanently erases the OPFS personal drive (",
+        el("code", null, "/home/user"),
+        ", including all saved notebooks, datasets, and Livebook Hubs/Secrets) from this browser and reboots with a clean drive."
+      ),
+      el("p", { className: "field-hint" }, "Export a backup first if you want to keep your files."),
+      el(
+        "div",
+        { className: "inline-actions", style: "justify-content:flex-end;margin-top:8px;" },
+        cancelBtn,
+        confirmBtn
+      )
+    );
+    cancelBtn.addEventListener("click", () => (modal.hidden = true));
+    confirmBtn.addEventListener("click", () => {
       modal.hidden = true;
       wipePersonalDriveCompletely();
     });
@@ -4983,11 +5911,16 @@ function updateDriveIndicators() {
 function hideFilesInlineBar() {
   const bar = $("files-inline-bar");
   bar.className = "files-inline-bar";
-  bar.innerHTML = "";
+  bar.replaceChildren();
+}
+
+function isLocalMountDir(p) {
+  const s = String(p || "");
+  return s === LOCAL_MOUNT_ROOT || s.startsWith(`${LOCAL_MOUNT_ROOT}/`);
 }
 
 function renderFilesCrumbs() {
-  const dir = normalizeGuestPath(filesCurrentDir);
+  const dir = normalizeGuestPath(filesCurrentDir, { allowLocalMount: Boolean(activeLocalMount) });
   const inDrive = dir === PERSONAL_DRIVE_ROOT || dir.startsWith(`${PERSONAL_DRIVE_ROOT}/`);
   const inWs = dir === WORKSPACE_ROOT || dir.startsWith(`${WORKSPACE_ROOT}/`);
   const inLocal = dir === LOCAL_MOUNT_ROOT || dir.startsWith(`${LOCAL_MOUNT_ROOT}/`);
@@ -5003,7 +5936,7 @@ function renderFilesCrumbs() {
   $("files-drop-overlay").textContent = `Drop files to save into ${dir}`;
 
   const crumbs = $("files-crumbs");
-  crumbs.innerHTML = "";
+  crumbs.replaceChildren();
   const baseRoot = inDrive ? PERSONAL_DRIVE_ROOT : inWs ? WORKSPACE_ROOT : LOCAL_MOUNT_ROOT;
   const baseLbl = inDrive ? "My Drive" : inWs ? "Workspace" : activeLocalMount?.name || "Local";
   const rel = dir.slice(baseRoot.length).replace(/^\/+/, "");
@@ -5035,7 +5968,11 @@ function renderFilesCrumbs() {
 async function shareNotebookAsFragmentLink(fullPath, fileName) {
   try {
     $("files-status").textContent = `Creating share link for ${fileName}...`;
-    const raw = await callHostRpc("readFile", { path: fullPath });
+    const allowLocalMount = isLocalMountDir(fullPath) && Boolean(activeLocalMount);
+    const [{ encodeNotebookFragment }, raw] = await Promise.all([
+      getExportImportMod(),
+      callHostRpc("readFile", { path: fullPath, allowLocalMount }),
+    ]);
     const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw || 0);
     if (bytes.byteLength > MAX_FRAGMENT_SHARE_BYTES) {
       showToast(
@@ -5066,7 +6003,11 @@ async function shareNotebookAsFragmentLink(fullPath, fileName) {
 async function downloadFolderAsZip(fullPath, folderName) {
   try {
     $("files-status").textContent = `Packing ${folderName}.zip...`;
-    const tree = await callHostRpc("readTree", { dir: fullPath });
+    const allowLocalMount = isLocalMountDir(fullPath) && Boolean(activeLocalMount);
+    const [{ buildStoredZip, triggerDownload }, tree] = await Promise.all([
+      getExportImportMod(),
+      callHostRpc("readTree", { dir: fullPath, allowLocalMount }),
+    ]);
     if (!Array.isArray(tree) || tree.length === 0) {
       showToast("Empty folder", `Folder "${folderName}" contains no files to download.`, { durationMs: 3500 });
       $("files-status").textContent = "Ready";
@@ -5094,47 +6035,60 @@ async function refreshFilesDrawer() {
   renderFilesCrumbs();
   const stage = $("files-list-stage");
   try {
+    const allowLocalMount = isLocalMountDir(filesCurrentDir) && Boolean(activeLocalMount);
     const [entries, st] = await Promise.all([
-      callHostRpc("listDir", { dir: filesCurrentDir }),
+      callHostRpc("listDir", { dir: filesCurrentDir, allowLocalMount }),
       callHostRpc("getStats"),
     ]);
     Object.assign(metrics, st);
     updateDriveIndicators();
 
     if (!entries.length) {
-      stage.innerHTML = `<div class="files-empty"><h3>This folder is empty</h3><p>Drop files here or click Upload. Files in /home/user are shared across all livemd.page tabs and persist locally in your browser.</p></div>`;
+      stage.replaceChildren(
+        el(
+          "div",
+          { className: "files-empty" },
+          el("h3", null, "This folder is empty"),
+          el(
+            "p",
+            null,
+            "Drop files here or click Upload. Files in /home/user are shared across all livemd.page tabs and persist locally in your browser."
+          )
+        )
+      );
       $("files-status").textContent = "0 items";
       return;
     }
 
-    stage.innerHTML = "";
+    const frag = document.createDocumentFragment();
     for (const entry of entries) {
       const fullPath = joinGuestPath(filesCurrentDir, entry.name);
       const row = document.createElement("div");
       row.className = "files-row";
 
       const isLivemd = entry.type !== "d" && entry.name.toLowerCase().endsWith(".livemd");
-      const main = document.createElement("div");
-      main.className = "files-row-main";
-      main.innerHTML =
-        `<span class="ico" style="color:${entry.type === "d" ? "var(--accent)" : "var(--muted)"}">${
-          entry.type === "d" ? ICONS.folder : ICONS.file
-        }</span>` +
-        `<span class="files-row-name" title="${escapeHtml(fullPath)}">${escapeHtml(entry.name)}</span>`;
+      const icoSpan = el(
+        "span",
+        { className: "ico", style: `color:${entry.type === "d" ? "var(--accent)" : "var(--muted)"}` },
+        createSvgIcon(entry.type === "d" ? "folder" : "file")
+      );
+      const nameSpan = el("span", { className: "files-row-name", title: fullPath }, entry.name);
+      const main = el("div", { className: "files-row-main" }, icoSpan, nameSpan);
 
-      const right = document.createElement("div");
-      right.className = "files-row-btns";
-      const meta = document.createElement("span");
-      meta.className = "files-row-meta";
-      meta.style.marginRight = "4px";
-      meta.textContent = entry.type === "d" ? "Folder" : formatBytes(entry.size);
+      const right = el("div", { className: "files-row-btns" });
+      const meta = el(
+        "span",
+        { className: "files-row-meta", style: "margin-right:4px;" },
+        entry.type === "d" ? "Folder" : formatBytes(entry.size)
+      );
       right.appendChild(meta);
 
       if (isLivemd) {
-        const btnOpen = document.createElement("button");
-        btnOpen.className = "row-ico-btn";
-        btnOpen.title = "Open in Livebook";
-        btnOpen.innerHTML = ICONS.play;
+        const btnOpen = el(
+          "button",
+          { className: "row-ico-btn", type: "button", title: "Open in Livebook" },
+          createSvgIcon("play")
+        );
         btnOpen.addEventListener("click", (e) => {
           e.stopPropagation();
           mountLivebookRoute(`/open?path=${encodeURIComponent(fullPath)}`);
@@ -5142,10 +6096,11 @@ async function refreshFilesDrawer() {
         });
         right.appendChild(btnOpen);
 
-        const btnLink = document.createElement("button");
-        btnLink.className = "row-ico-btn";
-        btnLink.title = "Copy #notebook= Share Link";
-        btnLink.innerHTML = ICONS.link;
+        const btnLink = el(
+          "button",
+          { className: "row-ico-btn", type: "button", title: "Copy #notebook= Share Link" },
+          createSvgIcon("link")
+        );
         btnLink.addEventListener("click", (e) => {
           e.stopPropagation();
           void shareNotebookAsFragmentLink(fullPath, entry.name);
@@ -5153,10 +6108,11 @@ async function refreshFilesDrawer() {
         right.appendChild(btnLink);
       }
 
-      const btnCopy = document.createElement("button");
-      btnCopy.className = "row-ico-btn";
-      btnCopy.title = `Copy path (${fullPath})`;
-      btnCopy.innerHTML = ICONS.copy;
+      const btnCopy = el(
+        "button",
+        { className: "row-ico-btn", type: "button", title: `Copy path (${fullPath})` },
+        createSvgIcon("copy")
+      );
       btnCopy.addEventListener("click", async (e) => {
         e.stopPropagation();
         await copyTextToClipboard(fullPath);
@@ -5165,25 +6121,30 @@ async function refreshFilesDrawer() {
       right.appendChild(btnCopy);
 
       if (entry.type === "d") {
-        const btnZip = document.createElement("button");
-        btnZip.className = "row-ico-btn";
-        btnZip.title = "Download folder as .zip";
-        btnZip.innerHTML = ICONS.download;
+        const btnZip = el(
+          "button",
+          { className: "row-ico-btn", type: "button", title: "Download folder as .zip" },
+          createSvgIcon("download")
+        );
         btnZip.addEventListener("click", (e) => {
           e.stopPropagation();
           void downloadFolderAsZip(fullPath, entry.name);
         });
         right.appendChild(btnZip);
       } else {
-        const btnDl = document.createElement("button");
-        btnDl.className = "row-ico-btn";
-        btnDl.title = "Download";
-        btnDl.innerHTML = ICONS.download;
+        const btnDl = el(
+          "button",
+          { className: "row-ico-btn", type: "button", title: "Download" },
+          createSvgIcon("download")
+        );
         btnDl.addEventListener("click", async (e) => {
           e.stopPropagation();
           try {
             $("files-status").textContent = `Downloading ${entry.name}...`;
-            const data = await callHostRpc("readFile", { path: fullPath });
+            const [{ triggerDownload }, data] = await Promise.all([
+              getExportImportMod(),
+              callHostRpc("readFile", { path: fullPath, allowLocalMount }),
+            ]);
             triggerDownload(new Blob([data], { type: "application/octet-stream" }), entry.name);
             $("files-status").textContent = `Downloaded ${entry.name}`;
           } catch (err) {
@@ -5193,18 +6154,18 @@ async function refreshFilesDrawer() {
         right.appendChild(btnDl);
       }
 
-      const btnDel = document.createElement("button");
-      btnDel.className = "row-ico-btn danger";
-      btnDel.title = "Delete";
-      btnDel.innerHTML = ICONS.trash;
+      const btnDel = el(
+        "button",
+        { className: "row-ico-btn danger", type: "button", title: "Delete" },
+        createSvgIcon("trash")
+      );
       btnDel.addEventListener("click", (e) => {
         e.stopPropagation();
         showDeleteBar(entry, fullPath);
       });
       right.appendChild(btnDel);
 
-      row.appendChild(main);
-      row.appendChild(right);
+      row.append(main, right);
       row.addEventListener("click", () => {
         if (entry.type === "d") {
           filesCurrentDir = fullPath;
@@ -5215,33 +6176,36 @@ async function refreshFilesDrawer() {
           closeSideDrawers();
         }
       });
-      stage.appendChild(row);
+      frag.appendChild(row);
     }
+    stage.replaceChildren(frag);
     $("files-status").textContent = `${entries.length} item${entries.length === 1 ? "" : "s"}`;
   } catch (err) {
-    stage.innerHTML = `<div class="files-empty"><h3>Waiting for shared VM</h3><p>${escapeHtml(err?.message || String(err))}</p></div>`;
+    stage.replaceChildren(
+      el(
+        "div",
+        { className: "files-empty" },
+        el("h3", null, "Waiting for shared VM"),
+        el("p", null, err?.message || String(err))
+      )
+    );
   }
 }
 
 function showMkdirBar() {
   const bar = $("files-inline-bar");
   bar.className = "files-inline-bar open";
-  bar.innerHTML = "";
-  const inp = document.createElement("input");
-  inp.type = "text";
-  inp.placeholder = "new-folder";
-  const ok = document.createElement("button");
-  ok.className = "btn primary sm";
-  ok.textContent = "Create";
-  const cancel = document.createElement("button");
-  cancel.className = "btn subtle sm";
-  cancel.textContent = "Cancel";
+  const inp = el("input", { type: "text", placeholder: "new-folder" });
+  const ok = el("button", { className: "btn primary sm", type: "button" }, "Create");
+  const cancel = el("button", { className: "btn subtle sm", type: "button" }, "Cancel");
   const submit = async () => {
     const name = inp.value.trim();
     if (!name || name.includes("/") || name.includes("\\") || name === "." || name === "..") return;
     hideFilesInlineBar();
     try {
-      await callHostRpc("mkdir", { path: joinGuestPath(filesCurrentDir, name) });
+      const target = joinGuestPath(filesCurrentDir, name);
+      const allowLocalMount = isLocalMountDir(target) && Boolean(activeLocalMount);
+      await callHostRpc("mkdir", { path: target, allowLocalMount });
       refreshFilesDrawer();
     } catch (err) {
       showToast("Could not create folder", err?.message || String(err));
@@ -5253,44 +6217,39 @@ function showMkdirBar() {
     if (e.key === "Enter") submit();
     else if (e.key === "Escape") hideFilesInlineBar();
   });
-  bar.appendChild(inp);
-  bar.appendChild(ok);
-  bar.appendChild(cancel);
+  bar.replaceChildren(inp, ok, cancel);
   inp.focus();
 }
 
 function showDeleteBar(entry, fullPath) {
   const bar = $("files-inline-bar");
   bar.className = "files-inline-bar open danger";
-  bar.innerHTML = "";
-  const txt = document.createElement("span");
-  txt.style.cssText = "flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
-  txt.textContent = `Delete "${entry.name}"?`;
-  const del = document.createElement("button");
-  del.className = "btn danger sm";
-  del.textContent = "Delete";
-  const cancel = document.createElement("button");
-  cancel.className = "btn subtle sm";
-  cancel.textContent = "Cancel";
+  const txt = el(
+    "span",
+    { style: "flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" },
+    `Delete "${entry.name}"?`
+  );
+  const del = el("button", { className: "btn danger sm", type: "button" }, "Delete");
+  const cancel = el("button", { className: "btn subtle sm", type: "button" }, "Cancel");
   del.addEventListener("click", async () => {
     hideFilesInlineBar();
     try {
-      await callHostRpc("deletePath", { path: fullPath });
+      const allowLocalMount = isLocalMountDir(fullPath) && Boolean(activeLocalMount);
+      await callHostRpc("deletePath", { path: fullPath, allowLocalMount });
       refreshFilesDrawer();
     } catch (err) {
       showToast("Delete failed", err?.message || String(err));
     }
   });
   cancel.addEventListener("click", hideFilesInlineBar);
-  bar.appendChild(txt);
-  bar.appendChild(del);
-  bar.appendChild(cancel);
+  bar.replaceChildren(txt, del, cancel);
 }
 
 async function uploadFilesIntoCurrentDir(fileList) {
   const files = Array.from(fileList || []);
   if (!files.length) return;
   uploadInProgress = true;
+  const allowLocalMount = isLocalMountDir(filesCurrentDir) && Boolean(activeLocalMount);
   try {
     for (let i = 0; i < files.length; i++) {
       const f = files[i];
@@ -5298,7 +6257,11 @@ async function uploadFilesIntoCurrentDir(fileList) {
       const dest = joinGuestPath(filesCurrentDir, safeName);
       $("files-status").textContent = `Uploading ${safeName} (${i + 1}/${files.length})...`;
       const buf = await f.arrayBuffer();
-      await callHostRpc("writeFile", { path: dest, bytes: buf }, tabRole === "peer" ? [buf] : []);
+      await callHostRpc(
+        "writeFile",
+        { path: dest, bytes: buf, allowLocalMount },
+        tabRole === "peer" ? [buf] : []
+      );
     }
     await refreshFilesDrawer();
     showToast("Files saved", `Saved ${files.length} file${files.length > 1 ? "s" : ""} to ${filesCurrentDir}.`, {
@@ -5371,7 +6334,7 @@ function hideTermCtxMenu() {
   const menu = $("term-ctx-menu");
   if (menu) {
     menu.hidden = true;
-    menu.innerHTML = "";
+    menu.replaceChildren();
   }
   termCtxTargetId = null;
 }
@@ -5382,7 +6345,7 @@ function openTermCtxMenu(tabIdTarget, clientX, clientY) {
   const idx = termTabs.findIndex((t) => t.id === tabIdTarget);
   if (idx === -1) return;
   termCtxTargetId = tabIdTarget;
-  menu.innerHTML = "";
+  menu.replaceChildren();
 
   const items = [
     {
@@ -5446,7 +6409,7 @@ function openTermCtxMenu(tabIdTarget, clientX, clientY) {
 
 function renderTerminalTabs() {
   const bar = $("term-tabs");
-  bar.innerHTML = "";
+  bar.replaceChildren();
   for (const tab of termTabs) {
     const isAct = tab.id === activeTermTabId;
     tab.paneEl.classList.toggle("active", isAct);
@@ -5534,6 +6497,8 @@ async function attachPtyToTab(tab) {
   if (!tab || tab.closed || tab.spawning) return;
   tab.spawning = true;
   tab.exited = false;
+  tab.lastCols = 0;
+  tab.lastRows = 0;
   const term = tab.xterm;
   const cols = term.cols || 80;
   const rows = term.rows || 14;
@@ -5639,6 +6604,7 @@ async function createTerminalTab(kind = "bash") {
     fontSize: 12.5,
     lineHeight: 1.25,
     cursorBlink: true,
+    scrollback: 2000,
     allowTransparency: false,
     theme: getXtermTheme(currentTheme),
   });
@@ -5654,6 +6620,8 @@ async function createTerminalTab(kind = "bash") {
     paneEl,
     localPty: null,
     remotePtyPort: null,
+    lastCols: 0,
+    lastRows: 0,
     exited: false,
     spawning: false,
     closed: false,
@@ -5691,11 +6659,29 @@ function fitActiveTerminal() {
   if (!tab || $("term-drawer").hidden) return;
   try {
     tab.fitAddon.fit();
-    if (tab.localPty) tab.localPty.resize(tab.xterm.cols, tab.xterm.rows);
-    else if (tab.remotePtyPort) {
-      tab.remotePtyPort.postMessage({ type: "resize", cols: tab.xterm.cols, rows: tab.xterm.rows });
+    const cols = tab.xterm.cols;
+    const rows = tab.xterm.rows;
+    if (cols > 0 && rows > 0 && (cols !== tab.lastCols || rows !== tab.lastRows)) {
+      tab.lastCols = cols;
+      tab.lastRows = rows;
+      if (tab.localPty) tab.localPty.resize(cols, rows);
+      else if (tab.remotePtyPort) {
+        tab.remotePtyPort.postMessage({ type: "resize", cols, rows });
+      }
     }
   } catch {}
+}
+
+function scheduleFitActiveTerminal() {
+  if (termFitRafId !== null) return;
+  if (typeof requestAnimationFrame === "function") {
+    termFitRafId = requestAnimationFrame(() => {
+      termFitRafId = null;
+      fitActiveTerminal();
+    });
+  } else {
+    fitActiveTerminal();
+  }
 }
 
 // ---------- P2P WebRTC Live Collaboration (Host & Guest, P1-4) ----------
@@ -5733,7 +6719,7 @@ function updateShareButtonIcon() {
   const isOpenAutoApprove = Boolean(
     p2pHost && p2pHostState?.active ? p2pHostState.autoApprove : $("chk-auto-approve")?.checked
   );
-  iconEl.innerHTML = isOpenAutoApprove ? ICONS.shareBroadcast : ICONS.shareLock;
+  setIcon(iconEl, isOpenAutoApprove ? "shareBroadcast" : "shareLock");
 }
 
 function setShareModeUi(mode) {
@@ -5817,7 +6803,7 @@ function renderShareModalState() {
     pill.hidden = true;
     lastRenderedQrUrl = "";
     const qrWrap = $("share-qr-wrap");
-    if (qrWrap) qrWrap.innerHTML = "";
+    if (qrWrap) qrWrap.replaceChildren();
     return;
   }
 
@@ -5837,42 +6823,40 @@ function renderShareModalState() {
     : "Approval required";
   $("share-peer-total").textContent = String(p2pHostState.connected.length);
 
-  // Render crisp inline QR SVG for the active invite link
+  // Lazy-render crisp inline QR SVG for the active invite link
   if (p2pHostState.inviteUrl && p2pHostState.inviteUrl !== lastRenderedQrUrl) {
-    lastRenderedQrUrl = p2pHostState.inviteUrl;
+    const targetInviteUrl = p2pHostState.inviteUrl;
+    lastRenderedQrUrl = targetInviteUrl;
     const qrWrap = $("share-qr-wrap");
     if (qrWrap) {
-      try {
-        const svg = renderQrSvg(p2pHostState.inviteUrl, { size: 100 });
-        qrWrap.replaceChildren(svg);
-      } catch {
-        qrWrap.textContent = "";
-      }
+      void getQrSvgMod()
+        .then(({ renderQrSvg }) => {
+          if (lastRenderedQrUrl !== targetInviteUrl) return;
+          const svg = renderQrSvg(targetInviteUrl, { size: 100 });
+          qrWrap.replaceChildren(svg);
+        })
+        .catch(() => {
+          if (lastRenderedQrUrl === targetInviteUrl) qrWrap.replaceChildren();
+        });
     }
   }
 
   const pendingWrap = $("share-pending-wrap");
   const pendingList = $("share-pending-list");
-  pendingList.innerHTML = "";
+  pendingList.replaceChildren();
   if (p2pHostState.pending.length > 0) {
     pendingWrap.hidden = false;
     for (const p of p2pHostState.pending) {
-      const row = document.createElement("div");
-      row.className = "collab-row";
-      row.innerHTML = `<div><strong>${escapeHtml(p.name)}</strong><div class="collab-row-meta">Waiting for approval</div></div>`;
-      const acts = document.createElement("div");
-      acts.className = "inline-actions";
-      const dec = document.createElement("button");
-      dec.className = "btn subtle sm";
-      dec.textContent = "Decline";
+      const dec = el("button", { className: "btn subtle sm", type: "button" }, "Decline");
       dec.addEventListener("click", () => p2pHost?.declinePeer(p.peerId));
-      const app = document.createElement("button");
-      app.className = "btn primary sm";
-      app.textContent = "Approve";
+      const app = el("button", { className: "btn primary sm", type: "button" }, "Approve");
       app.addEventListener("click", () => p2pHost?.approvePeer(p.peerId));
-      acts.appendChild(dec);
-      acts.appendChild(app);
-      row.appendChild(acts);
+      const row = el(
+        "div",
+        { className: "collab-row" },
+        el("div", null, el("strong", null, p.name), el("div", { className: "collab-row-meta" }, "Waiting for approval")),
+        el("div", { className: "inline-actions" }, dec, app)
+      );
       pendingList.appendChild(row);
     }
   } else {
@@ -5880,9 +6864,15 @@ function renderShareModalState() {
   }
 
   const peersList = $("share-peers-list");
-  peersList.innerHTML = "";
+  peersList.replaceChildren();
   if (p2pHostState.connected.length === 0) {
-    peersList.innerHTML = `<div class="collab-empty">No guests connected yet. Share the invite link or QR code above to collaborate in real time.</div>`;
+    peersList.appendChild(
+      el(
+        "div",
+        { className: "collab-empty" },
+        "No guests connected yet. Share the invite link or QR code above to collaborate in real time."
+      )
+    );
   } else {
     for (const p of p2pHostState.connected) {
       const stat = p2pPeerStats.get(p.peerId) || { mode: p.mode, rttMs: p.rttMs };
@@ -5893,16 +6883,19 @@ function renderShareModalState() {
       }
       const statSuffix = connParts.length ? ` (${connParts.join(", ")})` : "";
 
-      const row = document.createElement("div");
-      row.className = "collab-row";
-      row.innerHTML = `<div><strong>${escapeHtml(p.name)}</strong><div class="collab-row-meta">Connected ${escapeHtml(
-        formatRelativeAge(p.joinedAt)
-      )}${escapeHtml(statSuffix)}</div></div>`;
-      const kick = document.createElement("button");
-      kick.className = "btn danger sm";
-      kick.textContent = "Kick";
+      const kick = el("button", { className: "btn danger sm", type: "button" }, "Kick");
       kick.addEventListener("click", () => p2pHost?.kickPeer(p.peerId));
-      row.appendChild(kick);
+      const row = el(
+        "div",
+        { className: "collab-row" },
+        el(
+          "div",
+          null,
+          el("strong", null, p.name),
+          el("div", { className: "collab-row-meta" }, `Connected ${formatRelativeAge(p.joinedAt)}${statSuffix}`)
+        ),
+        kick
+      );
       peersList.appendChild(row);
     }
   }
@@ -5922,7 +6915,7 @@ async function startLiveSharing() {
   $("share-modal-msg").textContent = "";
 
   const hostName = $("inp-host-name").value.trim() || "Host";
-  localStorage.setItem("livemd_display_name", hostName);
+  writeSafePref("livemd_display_name", hostName);
   const autoApprove = $("chk-auto-approve").checked;
   const allowSource = $("chk-allow-source").checked;
 
@@ -5939,6 +6932,7 @@ async function startLiveSharing() {
   }
 
   try {
+    const { createP2pHost } = await getP2pHostMod();
     p2pHost = createP2pHost({
       vm,
       signalingBaseUrl: RUNTIME_CONFIG.collabSignalingUrl,
@@ -5955,6 +6949,7 @@ async function startLiveSharing() {
       onServerDown: ensureLivebookRunning,
       onStateChange: (st) => {
         p2pHostState = st;
+        aiAssistant?.syncVmBridge?.();
         renderShareModalState();
       },
       onJoinRequest: ({ name, approve, decline }) => {
@@ -5991,6 +6986,8 @@ async function startLiveSharing() {
     });
 
     p2pHostState = await p2pHost.start();
+    // Immediately disable :4099 AI bridge while P2P sharing is active
+    aiAssistant?.syncVmBridge?.();
     startShareStatsPolling();
     renderShareModalState();
     showToast("Live sharing active", "Copy the invite link or scan the QR code to collaborate peer-to-peer.", {
@@ -6002,6 +6999,7 @@ async function startLiveSharing() {
     p2pHost?.stop();
     p2pHost = null;
     p2pHostState = null;
+    aiAssistant?.syncVmBridge?.();
     $("share-modal-msg").textContent = err?.message || String(err);
   } finally {
     btn.disabled = false;
@@ -6015,6 +7013,7 @@ function stopLiveSharing(silent = false) {
   p2pHost.stop();
   p2pHost = null;
   p2pHostState = null;
+  aiAssistant?.syncVmBridge?.();
   renderShareModalState();
   if (!silent) {
     showToast("Sharing stopped", "All P2P guest connections were closed.");
@@ -6041,7 +7040,7 @@ function startAsP2pGuest() {
     RUNTIME_CONFIG.joinRoomId +
     "\nEnd-to-end encrypted DTLS WebRTC DataChannel. Zero local VM or disk space used.";
 
-  const savedName = localStorage.getItem("livemd_display_name") || `Guest-${Math.random().toString(36).slice(2, 6)}`;
+  const savedName = readSafePref("livemd_display_name") || `Guest-${Math.random().toString(36).slice(2, 6)}`;
   $("inp-guest-name").value = savedName;
   $("inp-guest-name").focus();
 
@@ -6057,71 +7056,79 @@ function startAsP2pGuest() {
     return;
   }
 
+  // Strip #key= secret fragment from location.hash after capture so it does not linger in URL bar or history
+  try {
+    if (location.hash && /(?:^|[#&])(?:key|k)=/i.test(location.hash)) {
+      history.replaceState(null, "", location.pathname + location.search);
+    }
+  } catch {}
+
   const doJoin = async () => {
     const guestName = $("inp-guest-name").value.trim() || "Guest";
-    localStorage.setItem("livemd_display_name", guestName);
+    writeSafePref("livemd_display_name", guestName);
     $("btn-guest-join").disabled = true;
     $("btn-guest-join").textContent = "Connecting...";
     $("guest-join-msg").textContent = "";
     $("boot-spinner").style.display = "inline-block";
 
-    p2pGuest?.disconnect();
-    p2pGuest = createP2pGuest({
-      roomId: RUNTIME_CONFIG.joinRoomId,
-      roomKeyB64: RUNTIME_CONFIG.joinKeyB64,
-      signalingBaseUrl: RUNTIME_CONFIG.collabSignalingUrl,
-      guestName,
-      getIframeWindow: () => livebookIframe?.contentWindow || null,
-      onStatus: (msg) => {
-        setBootHeadline(msg);
-        logBoot(msg);
-      },
-      onApprovalPending: () => {
-        setBootHeadline("Waiting for host approval...");
-      },
-      onApproved: ({ hostName, route, p2pSid, shareMode, appSlug }) => {
-        activeP2pSid = p2pSid || "";
-        guestHomeRoute = route || "/";
-        livebookReady = true;
-        if (shareMode === "app" && appSlug) {
-          setTopStatus("ready", `App ${appSlug} (P2P)`);
-          $("btn-lb-home").hidden = true;
-          showToast("Connected to App (P2P)", `Using ${hostName}'s "${appSlug}" Livebook app.`, {
-            accent: true,
-            durationMs: 4000,
-          });
-        } else if (shareMode === "apps") {
-          setTopStatus("ready", `Apps (P2P, ${hostName})`);
-          showToast("Connected to Apps (P2P)", `Viewing ${hostName}'s deployed Livebook apps.`, {
-            accent: true,
-            durationMs: 4000,
-          });
-        } else {
-          setTopStatus("ready", `P2P, ${hostName}`);
-          showToast("Connected via P2P", `Collaborating inside ${hostName}'s Livebook.`, {
-            accent: true,
-            durationMs: 4000,
-          });
-        }
-        mountLivebookRoute(guestHomeRoute);
-      },
-      onDisconnected: (reason) => {
-        activeP2pSid = "";
-        livebookReady = false;
-        p2pGuest = null;
-        setTopStatus("error", "Disconnected");
-        $("boot-screen").style.display = "flex";
-        $("iframe-host").style.display = "none";
-        livebookIframe = null;
-        $("boot-spinner").style.display = "none";
-        setBootHeadline(reason || "Disconnected from host.");
-        $("guest-join-msg").textContent = reason || "Disconnected from host.";
-        $("btn-guest-join").disabled = false;
-        $("btn-guest-join").textContent = "Reconnect";
-      },
-    });
-
     try {
+      const { createP2pGuest } = await getP2pGuestMod();
+      p2pGuest?.disconnect();
+      p2pGuest = createP2pGuest({
+        roomId: RUNTIME_CONFIG.joinRoomId,
+        roomKeyB64: RUNTIME_CONFIG.joinKeyB64,
+        signalingBaseUrl: RUNTIME_CONFIG.collabSignalingUrl,
+        guestName,
+        getIframeWindow: () => livebookIframe?.contentWindow || null,
+        onStatus: (msg) => {
+          setBootHeadline(msg);
+          logBoot(msg);
+        },
+        onApprovalPending: () => {
+          setBootHeadline("Waiting for host approval...");
+        },
+        onApproved: ({ hostName, route, p2pSid, shareMode, appSlug }) => {
+          activeP2pSid = p2pSid || "";
+          guestHomeRoute = route || "/";
+          livebookReady = true;
+          if (shareMode === "app" && appSlug) {
+            setTopStatus("ready", `App ${appSlug} (P2P)`);
+            $("btn-lb-home").hidden = true;
+            showToast("Connected to App (P2P)", `Using ${hostName}'s "${appSlug}" Livebook app.`, {
+              accent: true,
+              durationMs: 4000,
+            });
+          } else if (shareMode === "apps") {
+            setTopStatus("ready", `Apps (P2P, ${hostName})`);
+            showToast("Connected to Apps (P2P)", `Viewing ${hostName}'s deployed Livebook apps.`, {
+              accent: true,
+              durationMs: 4000,
+            });
+          } else {
+            setTopStatus("ready", `P2P, ${hostName}`);
+            showToast("Connected via P2P", `Collaborating inside ${hostName}'s Livebook.`, {
+              accent: true,
+              durationMs: 4000,
+            });
+          }
+          mountLivebookRoute(guestHomeRoute);
+        },
+        onDisconnected: (reason) => {
+          activeP2pSid = "";
+          livebookReady = false;
+          p2pGuest = null;
+          setTopStatus("error", "Disconnected");
+          $("boot-screen").style.display = "flex";
+          $("iframe-host").style.display = "none";
+          livebookIframe = null;
+          $("boot-spinner").style.display = "none";
+          setBootHeadline(reason || "Disconnected from host.");
+          $("guest-join-msg").textContent = reason || "Disconnected from host.";
+          $("btn-guest-join").disabled = false;
+          $("btn-guest-join").textContent = "Reconnect";
+        },
+      });
+
       await p2pGuest.connect();
     } catch (err) {
       if (err?.code === "IN_APP_WEBVIEW") {
@@ -6145,16 +7152,17 @@ function startAsP2pGuest() {
 }
 
 // ---------- Badge Generator ----------
-function updateBadgeGenerator() {
+async function updateBadgeGenerator() {
   const raw = $("inp-badge-url").value.trim() || "https://github.com/owner/repo/blob/main/tutorial.livemd";
   let isRepo = false;
-  if (isLikelyRepoImportInput(raw)) {
-    try {
+  try {
+    const { isLikelyRepoImportInput, parseRepoSpec } = await getExportImportMod();
+    if (isLikelyRepoImportInput(raw)) {
       parseRepoSpec(raw);
       isRepo = true;
-    } catch {
-      isRepo = false;
     }
+  } catch {
+    isRepo = false;
   }
   const direct = isRepo
     ? `https://livemd.page/?repo=${encodeURIComponent(raw)}`
@@ -6163,6 +7171,58 @@ function updateBadgeGenerator() {
   $("out-badge-url").value = direct;
   $("out-badge-md").value = `[![Run .livemd in Browser](${badgeImg})](${direct})`;
   $("badge-preview-link").href = direct;
+}
+
+// ---------- Lazy BYOK AI Assistant Mount (Forced Local Mount Deny) ----------
+function callAiHostRpc(op, args = {}, transfer = []) {
+  return callHostRpc(
+    op,
+    { ...args, allowLocalMount: false, denyLivebookData: true },
+    transfer
+  );
+}
+
+async function ensureAiAssistantMounted() {
+  if (aiAssistant) return aiAssistant;
+  if (aiAssistantInitPromise) return aiAssistantInitPromise;
+  aiAssistantInitPromise = (async () => {
+    const { createAiAssistant } = await getAiAssistantMod();
+    aiAssistant = createAiAssistant({
+      containerEl: $("ai-mount"),
+      callHostRpc: callAiHostRpc,
+      onOpenNotebook: (p) => {
+        mountLivebookRoute(`/open?path=${encodeURIComponent(p)}`);
+        closeSideDrawers();
+      },
+      getTheme: () => currentTheme,
+      getVm: () => (tabRole === "host" ? vm : null),
+      showToast: (msg) => showToast("AI Assistant", String(msg || ""), { durationMs: 3500 }),
+      trustStore,
+      isSharingActive: () => Boolean(p2pHostState?.active || p2pHost?.isActive?.()),
+    });
+    return aiAssistant;
+  })().catch((err) => {
+    aiAssistantInitPromise = null;
+    throw err;
+  });
+  return aiAssistantInitPromise;
+}
+
+function preloadSecondaryModulesInBackground() {
+  if (secondaryPreloadStarted) return;
+  secondaryPreloadStarted = true;
+  const run = () => {
+    void getExportImportMod().catch(() => {});
+    void getQrSvgMod().catch(() => {});
+    if (tabRole !== "p2p-guest") {
+      void ensureAiAssistantMounted().catch(() => {});
+    }
+  };
+  if (typeof requestIdleCallback === "function") {
+    requestIdleCallback(run, { timeout: 4000 });
+  } else {
+    setTimeout(run, 1500);
+  }
 }
 
 // ---------- Wire All UI Events ----------
@@ -6198,20 +7258,35 @@ function isTypingElement(el) {
 }
 
 function initUI() {
-  $("ico-open-url").innerHTML = ICONS.open;
-  $("ico-badge").innerHTML = ICONS.badge;
-  $("ico-home").innerHTML = ICONS.home;
-  $("ico-ai").innerHTML = ICONS.ai;
-  $("ico-ai-head").innerHTML = ICONS.ai;
-  $("ico-files").innerHTML = ICONS.folder;
-  $("ico-files-head").innerHTML = ICONS.folder;
-  $("ico-terminal").innerHTML = ICONS.terminal;
-  $("ico-settings").innerHTML = ICONS.settings;
-  $("ico-settings-head").innerHTML = ICONS.settings;
+  setIcon($("ico-open-url"), "open");
+  setIcon($("ico-badge"), "badge");
+  setIcon($("ico-home"), "home");
+  setIcon($("ico-ai"), "ai");
+  setIcon($("ico-ai-head"), "ai");
+  setIcon($("ico-files"), "folder");
+  setIcon($("ico-files-head"), "folder");
+  setIcon($("ico-terminal"), "terminal");
+  setIcon($("ico-settings"), "settings");
+  setIcon($("ico-settings-head"), "settings");
   updateShareButtonIcon();
 
   applyTheme(currentTheme);
   $("inp-wisp").value = configuredWispUrl;
+
+  trustStore.subscribe(() => {
+    if (!trustStore.canMountLocalFolder()) {
+      void unmountLocalFolder(true);
+    }
+    renderMountModalState();
+    aiAssistant?.syncVmBridge?.();
+    if (!trustStore.canUsePersistentStorage()) {
+      showTempStorageBanner(trustStore.getSandboxUiCopy().bannerText);
+    }
+  });
+  if (!trustStore.canUsePersistentStorage()) {
+    showTempStorageBanner(trustStore.getSandboxUiCopy().bannerText);
+  }
+  renderMountModalState();
 
   // Custom Light/Dark Dropdowns (P1-4)
   transportDropdown = createDropdown($("dd-transport"), {
@@ -6224,7 +7299,7 @@ function initUI() {
     onChange: async (nextVal) => {
       if (tabRole !== "host") return;
       livebookTransport = nextVal === "longpoll" ? "longpoll" : "websocket";
-      localStorage.setItem("livemd_transport", livebookTransport);
+      writeSafePref("livemd_transport", livebookTransport);
       if (hostBridge) {
         await hostBridge.setTransport(livebookTransport);
         if (livebookReady) mountLivebookRoute(getCurrentLivebookRoute());
@@ -6280,19 +7355,7 @@ function initUI() {
   $("btn-mount-pick")?.addEventListener("click", () => void pickAndMountLocalFolder());
   $("btn-mount-unmount")?.addEventListener("click", () => void unmountLocalFolder(false));
 
-  // BYOK AI Notebook Assistant (P1-7)
-  aiAssistant = createAiAssistant({
-    containerEl: $("ai-mount"),
-    callHostRpc,
-    onOpenNotebook: (p) => {
-      mountLivebookRoute(`/open?path=${encodeURIComponent(p)}`);
-      closeSideDrawers();
-    },
-    getTheme: () => currentTheme,
-    getVm: () => (tabRole === "host" ? vm : null),
-    showToast: (msg) => showToast("AI Assistant", String(msg || ""), { durationMs: 3500 }),
-  });
-
+  // Lazy-loaded BYOK AI Notebook Assistant (P1-7)
   const toggleAi = () => {
     if (tabRole === "p2p-guest") return;
     const opening = $("ai-drawer").hidden;
@@ -6300,6 +7363,9 @@ function initUI() {
     if (opening) {
       $("ai-drawer").hidden = false;
       $("btn-ai").classList.add("active");
+      void ensureAiAssistantMounted().catch((err) => {
+        showToast("AI Assistant unavailable", err?.message || String(err), { durationMs: 5000 });
+      });
     }
   };
   $("btn-ai").addEventListener("click", toggleAi);
@@ -6326,7 +7392,7 @@ function initUI() {
     b.classList.toggle("active", Number(b.dataset.cpus) === configuredCpus);
     b.addEventListener("click", () => {
       configuredCpus = Number(b.dataset.cpus);
-      localStorage.setItem("livemd_cpus", String(configuredCpus));
+      writeSafePref("livemd_cpus", String(configuredCpus));
       document.querySelectorAll("#seg-cpus [data-cpus]").forEach((x) => {
         x.classList.toggle("active", Number(x.dataset.cpus) === configuredCpus);
       });
@@ -6339,7 +7405,7 @@ function initUI() {
     b.addEventListener("click", () => {
       const gb = Number(b.dataset.gb);
       configuredDriveGiB = gb;
-      localStorage.setItem("livemd_drive_gib", String(gb));
+      writeSafePref("livemd_drive_gib", String(gb));
       updateDriveIndicators();
       $("st-drive-size-desc").textContent = `Set to ${gb} GiB. Click Reboot VM to expand your drive without losing files.`;
     });
@@ -6484,8 +7550,14 @@ function initUI() {
   });
 
   $("btn-wisp-save").addEventListener("click", () => {
-    configuredWispUrl = $("inp-wisp").value.trim();
-    localStorage.setItem("livemd_wisp_url", configuredWispUrl);
+    const check = validateWispUrl($("inp-wisp").value, { allowEmpty: true });
+    if (!check.ok) {
+      showToast("Invalid Wisp URL", check.error, { durationMs: 5000 });
+      return;
+    }
+    configuredWispUrl = check.url;
+    $("inp-wisp").value = configuredWispUrl;
+    writeSafePref("livemd_wisp_url", configuredWispUrl);
     rebootVm();
   });
 
@@ -6513,10 +7585,10 @@ function initUI() {
   $("btn-check-upd").addEventListener("click", () => checkForUpdatesNow(true));
   $("btn-reboot").addEventListener("click", rebootVm);
 
-  // Multi-Tab Terminal drawer + ResizeObserver + context menu dismissal
-  window.addEventListener("resize", () => fitActiveTerminal());
+  // Multi-Tab Terminal drawer + rAF-throttled ResizeObserver + context menu dismissal
+  window.addEventListener("resize", () => scheduleFitActiveTerminal());
   if (typeof ResizeObserver === "function" && $("term-mount")) {
-    termResizeObserver = new ResizeObserver(() => fitActiveTerminal());
+    termResizeObserver = new ResizeObserver(() => scheduleFitActiveTerminal());
     termResizeObserver.observe($("term-mount"));
   }
   document.addEventListener("pointerdown", (e) => {
@@ -6563,14 +7635,14 @@ function initUI() {
       const maxH = Math.floor(window.innerHeight * 0.75);
       const nextH = Math.max(150, Math.min(maxH, Math.round(startH + (startY - mv.clientY))));
       drawer.style.height = `${nextH}px`;
-      fitActiveTerminal();
+      scheduleFitActiveTerminal();
     };
     const onUp = () => {
       resizeHandle.classList.remove("dragging");
       $("iframe-host").style.pointerEvents = "";
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
-      fitActiveTerminal();
+      scheduleFitActiveTerminal();
     };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
@@ -6600,8 +7672,10 @@ function initUI() {
     btn.textContent = "Loading...";
     $("modal-open-msg").textContent = "";
     try {
+      const { isLikelyRepoImportInput, parseRepoSpec } = await getExportImportMod();
       if (isLikelyRepoImportInput(raw)) {
         const spec = parseRepoSpec(raw);
+        trustStore.markUntrustedImport(`Imported repository ${spec.displayLabel}`);
         closeUrlModal();
         await importRepoIntoWorkspace(spec);
         const next = new URL(location.href);
@@ -6610,6 +7684,7 @@ function initUI() {
         history.replaceState(null, "", next.toString());
         return;
       }
+      trustStore.markUntrustedImport("Imported external notebook URL");
       const res = await callHostRpc("importUrl", { url: raw });
       closeUrlModal();
       mountLivebookRoute(`/open?path=${encodeURIComponent(res.path)}`);
@@ -6635,7 +7710,7 @@ function initUI() {
     $("modal-open-msg").textContent = "";
     try {
       const safeName = (file.name || "local.livemd").replace(/[\\/\0\r\n]/g, "_").trim() || "local.livemd";
-      const dest = normalizeGuestPath(`/home/user/imported/${safeName}`);
+      const dest = normalizeGuestPath(`/home/user/imported/${safeName}`, { allowLocalMount: false });
       const buf = await file.arrayBuffer();
       await callHostRpc("writeFile", { path: dest, bytes: buf }, tabRole === "peer" ? [buf] : []);
       closeUrlModal();
@@ -6675,7 +7750,7 @@ function initUI() {
         $("inp-badge-url").value = RUNTIME_CONFIG.initialNotebookUrl;
       }
     }
-    updateBadgeGenerator();
+    void updateBadgeGenerator();
     $("inp-badge-url").focus();
   });
   $("btn-modal-badge-close").addEventListener("click", () => {
@@ -6684,7 +7759,7 @@ function initUI() {
   $("modal-badge").addEventListener("click", (e) => {
     if (e.target === $("modal-badge")) $("modal-badge").hidden = true;
   });
-  $("inp-badge-url").addEventListener("input", updateBadgeGenerator);
+  $("inp-badge-url").addEventListener("input", () => void updateBadgeGenerator());
   $("btn-copy-badge-url").addEventListener("click", async () => {
     await copyTextToClipboard($("out-badge-url").value);
     $("btn-copy-badge-url").textContent = "Copied";
@@ -6697,7 +7772,7 @@ function initUI() {
   });
 
   // Share Modal (P2P WebRTC)
-  $("inp-host-name").value = localStorage.getItem("livemd_display_name") || "Host";
+  $("inp-host-name").value = readSafePref("livemd_display_name") || "Host";
   document.querySelectorAll("#seg-share-mode [data-mode]").forEach((b) => {
     b.addEventListener("click", () => setShareModeUi(b.dataset.mode));
   });

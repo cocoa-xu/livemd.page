@@ -7,10 +7,13 @@
 export const MAX_GUEST_HTTP_BODY = 64 * 1024 * 1024;
 export const MAX_GUEST_WS_FRAME = 16 * 1024 * 1024;
 export const MAX_GUEST_WS_MSG = 32 * 1024 * 1024;
+export const MAX_WS_PENDING_WRITE_BYTES = 8 * 1024 * 1024;
+export const MAX_GUEST_HTTP_HEADERS = 128;
 export const GUEST_HTTP_TIMEOUT_MS = 45000;
 export const GUEST_WS_HANDSHAKE_TIMEOUT_MS = 15000;
 export const MAX_COOKIES = 64;
 export const MAX_COOKIE_LENGTH = 4096;
+export const MAX_COOKIE_JAR_CHARS = 32 * 1024;
 
 const CRLF2 = new Uint8Array([13, 10, 13, 10]);
 const CRLF = new Uint8Array([13, 10]);
@@ -342,14 +345,29 @@ export class StreamBuffer {
 }
 
 export class CookieJar {
-  constructor() {
+  constructor({
+    maxCookies = MAX_COOKIES,
+    maxCookieLength = MAX_COOKIE_LENGTH,
+    maxTotalChars = MAX_COOKIE_JAR_CHARS,
+  } = {}) {
+    this.maxCookies = maxCookies;
+    this.maxCookieLength = maxCookieLength;
+    this.maxTotalChars = maxTotalChars;
     this.cookies = new Map(); // name -> { value, expiresAt }
+    this.totalPairChars = 0;
+  }
+
+  _deleteKey(name) {
+    const entry = this.cookies.get(name);
+    if (!entry) return;
+    this.totalPairChars -= name.length + 1 + entry.value.length;
+    this.cookies.delete(name);
   }
 
   _pruneExpired(nowMs = Date.now()) {
     for (const [name, entry] of Array.from(this.cookies.entries())) {
       if (entry && entry.expiresAt !== null && entry.expiresAt <= nowMs) {
-        this.cookies.delete(name);
+        this._deleteKey(name);
       }
     }
   }
@@ -403,27 +421,42 @@ export class CookieJar {
     }
 
     if (expired) {
-      this.cookies.delete(name);
+      this._deleteKey(name);
       return;
     }
 
-    if (name.length + val.length > MAX_COOKIE_LENGTH) {
+    const entrySize = name.length + 1 + val.length;
+    if (
+      this.maxCookies <= 0 ||
+      name.length + val.length > this.maxCookieLength ||
+      entrySize > this.maxTotalChars
+    ) {
       return;
     }
 
     if (this.cookies.has(name)) {
-      this.cookies.delete(name);
+      this._deleteKey(name);
     }
-    this.cookies.set(name, { value: val, expiresAt });
 
-    if (this.cookies.size > MAX_COOKIES) {
+    if (
+      this.cookies.size >= this.maxCookies ||
+      this.totalPairChars + entrySize + this.cookies.size * 2 > this.maxTotalChars
+    ) {
       this._pruneExpired(nowMs);
     }
-    while (this.cookies.size > MAX_COOKIES) {
+
+    while (
+      this.cookies.size > 0 &&
+      (this.cookies.size >= this.maxCookies ||
+        this.totalPairChars + entrySize + this.cookies.size * 2 > this.maxTotalChars)
+    ) {
       const oldestKey = this.cookies.keys().next().value;
       if (oldestKey === undefined) break;
-      this.cookies.delete(oldestKey);
+      this._deleteKey(oldestKey);
     }
+
+    this.cookies.set(name, { value: val, expiresAt });
+    this.totalPairChars += entrySize;
   }
 
   headerValue(nowMs = Date.now()) {
@@ -433,22 +466,57 @@ export class CookieJar {
       .map(([k, entry]) => `${k}=${entry.value}`)
       .join("; ");
   }
+
+  clear() {
+    this.cookies.clear();
+    this.totalPairChars = 0;
+  }
 }
 
 // Bound concurrent vsock HTTP connections so parallel font/asset bursts from Host
 // and P2P Guests never overwhelm unkernel vsock or trigger early EOF before headers.
 // Long-held Phoenix LongPoll paths use a separate generous pool so open LongPolls
 // never starve static assets or API calls.
-const MAX_CONCURRENT_GUEST_HTTP = 6;
-const MAX_CONCURRENT_GUEST_LONGPOLL = 16;
+export const MAX_CONCURRENT_GUEST_HTTP = 8;
+export const MAX_CONCURRENT_GUEST_LONGPOLL = 16;
 const GUEST_LONGPOLL_PATH_RE = /^\/(?:live|socket)\/longpoll(?:\/|\?|$)/;
+
+function makeAbortError(message = "Guest HTTP request aborted") {
+  const err = new Error(message);
+  err.name = "AbortError";
+  err.aborted = true;
+  return err;
+}
 
 function createSlotSemaphore(limit) {
   let active = 0;
   const queue = [];
-  return function withSlot(fn) {
+  return function withSlot(fn, signal = null) {
+    if (signal?.aborted) {
+      return Promise.reject(makeAbortError());
+    }
     return new Promise((resolve, reject) => {
+      let started = false;
+      let queuedEntry = null;
+      const onAbort = () => {
+        if (started) return;
+        if (queuedEntry) {
+          const idx = queue.indexOf(queuedEntry);
+          if (idx !== -1) queue.splice(idx, 1);
+          queuedEntry = null;
+        }
+        reject(makeAbortError());
+      };
       const run = async () => {
+        started = true;
+        queuedEntry = null;
+        signal?.removeEventListener?.("abort", onAbort);
+        if (signal?.aborted) {
+          reject(makeAbortError());
+          const next = queue.shift();
+          if (next) next();
+          return;
+        }
         active++;
         try {
           resolve(await fn());
@@ -460,8 +528,13 @@ function createSlotSemaphore(limit) {
           if (next) next();
         }
       };
-      if (active < limit) run();
-      else queue.push(run);
+      if (active < limit) {
+        run();
+      } else {
+        queuedEntry = run;
+        signal?.addEventListener?.("abort", onAbort, { once: true });
+        queue.push(run);
+      }
     });
   };
 }
@@ -478,6 +551,11 @@ async function guestHttpRequestOnce(
   state = null,
   opts = {}
 ) {
+  const externalSignal = opts.signal || req?.signal || null;
+  if (externalSignal?.aborted) {
+    throw makeAbortError();
+  }
+
   const method = String(req.method || "GET").toUpperCase();
   if (!isValidHttpMethod(method)) {
     throw new Error("Invalid HTTP request method");
@@ -491,10 +569,32 @@ async function guestHttpRequestOnce(
   }
   const bodyBytes = req.body ? new Uint8Array(req.body) : null;
 
-  const skip = new Set(["host", "connection", "content-length", "transfer-encoding", "cookie"]);
+  const rawHeaders = Array.isArray(req.headers) ? req.headers : [];
+  if (rawHeaders.length > MAX_GUEST_HTTP_HEADERS) {
+    throw new Error("Too many HTTP request headers");
+  }
+
+  const skip = new Set([
+    "host",
+    "connection",
+    "keep-alive",
+    "content-length",
+    "transfer-encoding",
+    "cookie",
+    "upgrade",
+    "expect",
+    "te",
+    "trailer",
+    "proxy-authorization",
+    "proxy-connection",
+    "proxy-authenticate",
+  ]);
   let head = `${method} ${path} HTTP/1.1\r\nHost: ${hostHeader}\r\n`;
   let hasAcceptEncoding = false;
-  for (const [k, v] of req.headers || []) {
+  for (const entry of rawHeaders) {
+    if (!Array.isArray(entry) || entry.length < 2) continue;
+    const k = entry[0];
+    const v = entry[1];
     if (!isValidHttpHeaderName(k)) {
       throw new Error("Invalid HTTP header name");
     }
@@ -507,6 +607,8 @@ async function guestHttpRequestOnce(
     if (lk === "accept-encoding") hasAcceptEncoding = true;
     head += `${k}: ${valStr}\r\n`;
   }
+  // Livebook Plug.Static ships precompressed .gz static assets in EROFS (for example app.js.gz and app.css.gz)
+  // without uncompressed duplicates, so default requests must advertise gzip alongside identity.
   if (!hasAcceptEncoding) head += "Accept-Encoding: gzip, identity\r\n";
 
   const cookieStr = cookieJar ? cookieJar.headerValue() : "";
@@ -537,32 +639,58 @@ async function guestHttpRequestOnce(
   let reader = null;
   let timer = null;
   let timedOut = false;
+  let aborted = false;
+  let rejectCancel = null;
 
-  const abortSocketResources = () => {
-    try { writer?.abort(new Error("Guest HTTP request timed out")).catch(() => {}); } catch {}
+  const abortSocketResources = (reasonMsg = "Guest HTTP request cancelled") => {
+    try { writer?.abort(new Error(reasonMsg)).catch(() => {}); } catch {}
     try { writer?.releaseLock(); } catch {}
-    try { reader?.cancel(new Error("Guest HTTP request timed out")).catch(() => {}); } catch {}
+    try { reader?.cancel(new Error(reasonMsg)).catch(() => {}); } catch {}
     try { reader?.releaseLock(); } catch {}
     try { sock?.close(); } catch {}
   };
 
-  const timeoutPromise = new Promise((_, reject) => {
-    timer = setTimeout(() => {
-      timedOut = true;
-      try { ac?.abort(new Error("Guest HTTP request timed out")); } catch {}
-      abortSocketResources();
-      reject(new Error(`Guest HTTP request timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
+  const cancelPromise = new Promise((_, reject) => {
+    rejectCancel = reject;
   });
+  cancelPromise.catch(() => {});
+
+  timer = setTimeout(() => {
+    timedOut = true;
+    try { ac?.abort(new Error("Guest HTTP request timed out")); } catch {}
+    abortSocketResources("Guest HTTP request timed out");
+    rejectCancel?.(new Error(`Guest HTTP request timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+
+  const onExternalAbort = () => {
+    aborted = true;
+    try { ac?.abort(makeAbortError()); } catch {}
+    abortSocketResources("Guest HTTP request aborted");
+    rejectCancel?.(makeAbortError());
+  };
+  externalSignal?.addEventListener?.("abort", onExternalAbort, { once: true });
 
   const exchangePromise = (async () => {
+    const connectPromise = Promise.resolve().then(() => vm.connect(port));
+    connectPromise.then(
+      (lateSock) => {
+        if (timedOut || aborted || ac?.signal?.aborted || externalSignal?.aborted) {
+          try { lateSock?.close(); } catch {}
+        }
+      },
+      () => {}
+    );
     try {
-      sock = await vm.connect(port);
+      sock = await Promise.race([connectPromise, cancelPromise]);
     } catch (err) {
-      if (state) state.connectFailed = true;
+      if (!timedOut && !aborted && state) state.connectFailed = true;
       throw err;
     }
 
+    if (aborted || externalSignal?.aborted) {
+      try { sock?.close(); } catch {}
+      throw makeAbortError();
+    }
     if (timedOut || ac?.signal?.aborted) {
       try { sock?.close(); } catch {}
       throw new Error(`Guest HTTP request timed out after ${timeoutMs}ms`);
@@ -579,7 +707,8 @@ async function guestHttpRequestOnce(
       } else {
         await writer.write(headBytes);
       }
-      await writer.close().catch(() => {});
+      // Do not half-close writable before reading response headers because strict
+      // HTTP/1.1 servers treat an early client FIN as disconnect before response headers.
 
       const rawHead = await sb.readUntil(CRLF2);
       if (!rawHead) throw new Error("Guest closed connection before HTTP response headers");
@@ -688,16 +817,32 @@ async function guestHttpRequestOnce(
   exchangePromise.catch(() => {});
 
   try {
-    return await Promise.race([exchangePromise, timeoutPromise]);
+    return await Promise.race([exchangePromise, cancelPromise]);
   } finally {
     if (timer !== null) {
       clearTimeout(timer);
       timer = null;
     }
-    if (timedOut) {
-      abortSocketResources();
+    externalSignal?.removeEventListener?.("abort", onExternalAbort);
+    if (timedOut || aborted) {
+      abortSocketResources(aborted ? "Guest HTTP request aborted" : "Guest HTTP request timed out");
     }
   }
+}
+
+function sleepAbortable(ms, signal = null) {
+  if (signal?.aborted) return Promise.reject(makeAbortError());
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => {
+      signal?.removeEventListener?.("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(makeAbortError());
+    };
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+  });
 }
 
 export async function guestHttpRequest(
@@ -708,6 +853,10 @@ export async function guestHttpRequest(
   hostHeader = "127.0.0.1:8080",
   opts = {}
 ) {
+  const signal = opts.signal || req?.signal || null;
+  if (signal?.aborted) {
+    throw makeAbortError();
+  }
   const method = String(req.method || "GET").toUpperCase();
   const idempotent = method === "GET" || method === "HEAD";
   const maxAttempts = idempotent ? 4 : 2;
@@ -718,21 +867,29 @@ export async function guestHttpRequest(
   let recoveredOnce = false;
   let lastErr;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (signal?.aborted) throw makeAbortError();
     const state = { connectFailed: false, wrote: false };
     try {
-      return await runWithSlot(() =>
-        guestHttpRequestOnce(vm, port, req, cookieJar, hostHeader, state, opts)
+      return await runWithSlot(
+        () => guestHttpRequestOnce(vm, port, req, cookieJar, hostHeader, state, opts),
+        signal
       );
     } catch (err) {
       lastErr = err;
+      if (signal?.aborted || err?.aborted || err?.name === "AbortError") {
+        throw err;
+      }
       const msg = String(err?.message || err);
       const isConnRefused = msg.includes("ECONNREFUSED") || msg.includes("Connection refused");
       if (isConnRefused && !state.wrote && onServerDown && !recoveredOnce) {
         recoveredOnce = true;
         try {
           await onServerDown();
+          if (signal?.aborted) throw makeAbortError();
           continue;
-        } catch {}
+        } catch (recErr) {
+          if (signal?.aborted || recErr?.aborted) throw recErr;
+        }
       }
       const retryable = idempotent
         ? isConnRefused ||
@@ -742,7 +899,7 @@ export async function guestHttpRequest(
           msg.includes("closed")
         : !state.wrote && state.connectFailed && isConnRefused;
       if (!retryable || attempt + 1 >= maxAttempts) throw err;
-      await new Promise((r) => setTimeout(r, 200 * (attempt + 1)));
+      await sleepAbortable(200 * (attempt + 1), signal);
     }
   }
   throw lastErr;
@@ -865,6 +1022,12 @@ export async function openGuestWebSocket(
   let writer = null;
   let reader = null;
   let handshakeTimer = null;
+  let writeChain = Promise.resolve();
+  let pendingWriteBytes = 0;
+  const maxPendingWriteBytes =
+    Number.isFinite(Number(opts.maxPendingWriteBytes)) && Number(opts.maxPendingWriteBytes) > 0
+      ? Number(opts.maxPendingWriteBytes)
+      : MAX_WS_PENDING_WRITE_BYTES;
 
   const clearHandshakeTimer = () => {
     if (handshakeTimer !== null) {
@@ -877,6 +1040,7 @@ export async function openGuestWebSocket(
     clearHandshakeTimer();
     if (closed) return;
     closed = true;
+    pendingWriteBytes = 0;
     if (activeConnections) activeConnections.delete(cleanup);
     try {
       clientPort.postMessage({ type: "close", code, reason, wasClean });
@@ -886,6 +1050,33 @@ export async function openGuestWebSocket(
     try { reader?.cancel().catch(() => {}); } catch {}
     try { reader?.releaseLock(); } catch {}
     try { sock?.close(); } catch {}
+  };
+
+  const enqueueGuestWrite = (wireFrame, { closeAfter = false, closeCode = 1000, closeReason = "" } = {}) => {
+    if (closed || !writer) return;
+    const frameBytes = wireFrame.byteLength;
+    if (pendingWriteBytes + frameBytes > maxPendingWriteBytes) {
+      try {
+        clientPort.postMessage({
+          type: "error",
+          message: "WebSocket write queue exceeded 8 MiB limit",
+        });
+      } catch {}
+      cleanup(1009, "WebSocket write queue exceeded 8 MiB limit", false);
+      return;
+    }
+    pendingWriteBytes += frameBytes;
+    writeChain = writeChain
+      .then(() => {
+        if (!closed && writer) return writer.write(wireFrame);
+      })
+      .catch(() => {
+        if (!closeAfter) cleanup(1006, "write error", false);
+      })
+      .finally(() => {
+        pendingWriteBytes = Math.max(0, pendingWriteBytes - frameBytes);
+        if (closeAfter) cleanup(closeCode, closeReason, true);
+      });
   };
 
   if (activeConnections) activeConnections.add(cleanup);
@@ -996,23 +1187,27 @@ export async function openGuestWebSocket(
       if (k === "set-cookie" && cookieJar) cookieJar.ingestSetCookie(v);
     }
 
-    clientPort.onmessage = async (ev) => {
+    clientPort.onmessage = (ev) => {
       const m = ev.data;
       if (!m || closed) return;
       try {
         if (m.type === "send") {
           const opcode = m.binary ? 0x2 : 0x1;
           const bytes = m.binary ? new Uint8Array(m.data) : utf8Enc.encode(m.data);
-          await writer.write(encodeClientWsFrame(opcode, bytes));
+          enqueueGuestWrite(encodeClientWsFrame(opcode, bytes));
         } else if (m.type === "close") {
           const code = m.code ?? 1000;
-          const rBytes = utf8Enc.encode(m.reason || "");
+          const reason = m.reason || "";
+          const rBytes = utf8Enc.encode(reason).subarray(0, 123);
           const payload = new Uint8Array(2 + rBytes.length);
           payload[0] = (code >>> 8) & 0xff;
           payload[1] = code & 0xff;
           payload.set(rBytes, 2);
-          await writer.write(encodeClientWsFrame(0x8, payload));
-          cleanup(code, m.reason || "", true);
+          enqueueGuestWrite(encodeClientWsFrame(0x8, payload), {
+            closeAfter: true,
+            closeCode: code,
+            closeReason: reason,
+          });
         }
       } catch {
         cleanup(1006, "write error", false);
@@ -1033,7 +1228,12 @@ export async function openGuestWebSocket(
       }
 
       if (frame.opcode === 0x9) {
-        await writer.write(encodeClientWsFrame(0xA, frame.payload)).catch(() => {});
+        const pong = encodeClientWsFrame(0xA, frame.payload);
+        writeChain = writeChain
+          .then(() => {
+            if (!closed && writer) return writer.write(pong);
+          })
+          .catch(() => {});
         continue;
       }
       if (frame.opcode === 0xA) continue;
@@ -1044,7 +1244,12 @@ export async function openGuestWebSocket(
           code = (frame.payload[0] << 8) | frame.payload[1];
           reason = utf8Dec.decode(frame.payload.subarray(2));
         }
-        await writer.write(encodeClientWsFrame(0x8, frame.payload.subarray(0, 2))).catch(() => {});
+        const echoClose = encodeClientWsFrame(0x8, frame.payload.subarray(0, 2));
+        await writeChain
+          .then(() => {
+            if (!closed && writer) return writer.write(echoClose);
+          })
+          .catch(() => {});
         cleanup(code, reason, true);
         break;
       }
@@ -1112,7 +1317,11 @@ export async function openGuestWebSocket(
       const closePayload = new Uint8Array(2);
       closePayload[0] = (1009 >>> 8) & 0xff;
       closePayload[1] = 1009 & 0xff;
-      await writer.write(encodeClientWsFrame(0x8, closePayload)).catch(() => {});
+      await writeChain
+        .then(() => {
+          if (!closed && writer) return writer.write(encodeClientWsFrame(0x8, closePayload));
+        })
+        .catch(() => {});
     }
     if (!closed) {
       try {

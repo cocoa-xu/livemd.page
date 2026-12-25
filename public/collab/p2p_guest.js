@@ -11,6 +11,7 @@
 // ============================================================================
 import { ensureServiceWorkerReady } from "../bridge/livebook_bridge.js";
 import {
+  ChunkReassembler,
   DEFAULT_ICE_SERVERS,
   FLAG_BIN,
   FLAG_FIN,
@@ -18,12 +19,13 @@ import {
   FRAME_HTTP_REQ,
   FRAME_HTTP_RES,
   FRAME_WS_DATA,
+  MAX_CTRL_BYTES,
   NONCE_HEX_RE,
+  PRE_AUTH_MAX_CTRL_BYTES,
   ROOM_ID_RE,
   WS_OP,
   buildSignalUrl,
   computeMutualAuthProof,
-  concatUint8Arrays,
   constantTimeEqual,
   createDataChannelMux,
   createWsFrameReassembler,
@@ -40,6 +42,32 @@ import {
   sendWithBackpressure,
   toUint8Array,
 } from "./p2p_mux.js";
+
+const SECRET_STORAGE_PREFIX = "livemd_share_key_";
+
+function clearRoomSecretFromStorage(roomId, storage = null) {
+  if (typeof roomId !== "string" || !roomId) return;
+  const store = storage || (typeof sessionStorage !== "undefined" ? sessionStorage : null);
+  if (!store || typeof store.removeItem !== "function") return;
+  try {
+    store.removeItem(`${SECRET_STORAGE_PREFIX}${roomId}`);
+  } catch {}
+}
+
+function formatApprovalDeniedReason(rawReason) {
+  if (rawReason === "timeout") return "Host approval timed out.";
+  if (rawReason === "capacity") return "Room is full.";
+  if (rawReason === "reroute") return "Session was rerouted by the host.";
+  if (rawReason === "declined" || !rawReason) return "Host declined your join request.";
+  return String(rawReason);
+}
+
+function formatByeReason(ctrl) {
+  if (typeof ctrl?.detail === "string" && ctrl.detail.trim()) return ctrl.detail.trim();
+  if (ctrl?.reason === "kicked") return "Removed by host.";
+  if (ctrl?.reason === "reroute") return "Session was rerouted by the host.";
+  return "Host ended the live sharing session.";
+}
 
 const utf8Enc = new TextEncoder();
 const utf8Dec = new TextDecoder();
@@ -135,6 +163,7 @@ export function createP2pGuest({
   onApproved = () => {},
   onDisconnected = () => {},
   onMetrics = () => {},
+  storage = null,
   WebSocketImpl = null,
   RTCPeerConnectionImpl = null,
 }) {
@@ -244,8 +273,8 @@ export function createP2pGuest({
     httpWaiters.set(id, {
       replyPort,
       meta: null,
-      chunks: [],
-      totalBytes: 0,
+      reassembler: new ChunkReassembler(MAX_HTTP_RES_BYTES),
+      body: null,
       gzipped: false,
       timer,
       method,
@@ -269,7 +298,10 @@ export function createP2pGuest({
   function openMuxWebSocket(msg, clientPort) {
     const wsId = nextStreamId++;
     if (nextStreamId > 0x7fffffff) nextStreamId = 1;
-    wsMap.set(wsId, { port: clientPort, chunks: [], chunkBytes: 0 });
+    wsMap.set(wsId, {
+      port: clientPort,
+      reassembler: new ChunkReassembler(MAX_WS_MSG_BYTES),
+    });
 
     clientPort.onmessage = (ev) => {
       const m = ev.data;
@@ -500,6 +532,20 @@ export function createP2pGuest({
         rejectWsClientPort(clientPort, "Unauthorized WebSocket source", 1008);
         return;
       }
+    } else {
+      let isOwnedChild = false;
+      try {
+        isOwnedChild = Boolean(
+          typeof window !== "undefined" &&
+            event.source &&
+            event.source !== window &&
+            event.source.parent === window
+        );
+      } catch {}
+      if (!isOwnedChild) {
+        rejectWsClientPort(clientPort, "Unauthorized WebSocket source", 1008);
+        return;
+      }
     }
 
     if (expectedWsToken) {
@@ -634,7 +680,8 @@ export function createP2pGuest({
     httpWaiters.delete(id);
 
     try {
-      let body = w.chunks.length ? concatUint8Arrays(w.chunks, w.totalBytes) : new Uint8Array(0);
+      let body = w.body instanceof Uint8Array ? w.body : new Uint8Array(0);
+      w.reassembler?.reset();
       const isGzip = Boolean(w.meta.gzip || w.gzipped);
       if (isGzip && body.byteLength > 0) {
         body = await maybeGunzipBytes(body, MAX_HTTP_RES_BYTES);
@@ -758,14 +805,28 @@ export function createP2pGuest({
 
   function attachControlDataChannel(dc) {
     mux = createDataChannelMux(dc, {
+      getMaxCtrlBytes: () => (approved ? MAX_CTRL_BYTES : PRE_AUTH_MAX_CTRL_BYTES),
       onCtrl: async (ctrl) => {
         if (!ctrl || typeof ctrl !== "object" || destroyed) return;
 
+        if (ctrl.op === "bye") {
+          disconnect(formatByeReason(ctrl));
+          return;
+        }
+
         if (ctrl.op === "hb") {
+          if (!approved) {
+            disconnect("Unexpected pre-auth protocol message.");
+            return;
+          }
           mux.sendCtrl({ op: "hb-ack", ...(typeof ctrl.ts === "number" ? { ts: ctrl.ts } : {}) });
           return;
         }
         if (ctrl.op === "hb-ack") {
+          if (!approved) {
+            disconnect("Unexpected pre-auth protocol message.");
+            return;
+          }
           if (typeof ctrl.ts === "number" && lastRttMs === null) {
             lastRttMs = Math.max(0, Date.now() - ctrl.ts);
             try { onMetrics({ mode: lastMode || "P2P Direct", rttMs: lastRttMs }); } catch {}
@@ -775,19 +836,21 @@ export function createP2pGuest({
 
         if (ctrl.op === "auth-challenge") {
           if (approved || pendingAuth) {
-            disconnect("Host sent duplicate authentication challenge.");
+            disconnect("Host sent duplicate authentication challenge.", { authFailed: true });
             return;
           }
           const hostNonce = typeof ctrl.hostNonce === "string" ? ctrl.hostNonce : "";
           if (ctrl.roomId !== roomId || !NONCE_HEX_RE.test(hostNonce)) {
-            disconnect("Host sent invalid authentication challenge.");
+            disconnect("Host sent invalid authentication challenge.", { authFailed: true });
             return;
           }
 
           const guestFp = extractSdpFingerprints(pc?.localDescription?.sdp);
           const hostFp = extractSdpFingerprints(pc?.remoteDescription?.sdp);
           if (!guestFp || !hostFp) {
-            disconnect("Authentication failed because WebRTC DTLS fingerprints are missing.");
+            disconnect("Authentication failed because WebRTC DTLS fingerprints are missing.", {
+              authFailed: true,
+            });
             return;
           }
 
@@ -807,7 +870,7 @@ export function createP2pGuest({
               guestFp
             );
           } catch {
-            disconnect("Could not compute invite key proof.");
+            disconnect("Could not compute invite key proof.", { authFailed: true });
             return;
           }
           if (destroyed) return;
@@ -823,7 +886,11 @@ export function createP2pGuest({
         }
 
         if (ctrl.op === "rejected") {
-          disconnect(ctrl.reason || "Host declined your join request.");
+          const reason = ctrl.reason || "Host declined your join request.";
+          const authFailed =
+            !approved &&
+            /invite key|dtls|fingerprint|authentication|binding/i.test(String(reason));
+          disconnect(reason, { authFailed });
           return;
         }
 
@@ -831,7 +898,7 @@ export function createP2pGuest({
           const authCtx = pendingAuth;
           pendingAuth = null;
           if (!authCtx || approved) {
-            disconnect("Host verification failed.");
+            disconnect("Host verification failed.", { authFailed: true });
             return;
           }
 
@@ -865,7 +932,9 @@ export function createP2pGuest({
             constantTimeEqual(hostProof.toLowerCase(), expectedHostProof);
 
           if (!hostValid) {
-            disconnect("Host verification failed. Remote peer does not match the share link.");
+            disconnect("Host verification failed. Remote peer does not match the share link.", {
+              authFailed: true,
+            });
             return;
           }
 
@@ -900,8 +969,11 @@ export function createP2pGuest({
           return;
         }
 
-        // Strict fail-closed: ignore all HTTP/WS frames before mutual auth completes
-        if (!approved) return;
+        // Strict fail-closed drop on any non-auth control frame before mutual auth completes
+        if (!approved) {
+          disconnect("Unexpected pre-auth protocol message.");
+          return;
+        }
 
         if (ctrl.op === "http-res") {
           const w = httpWaiters.get(ctrl.id);
@@ -909,6 +981,7 @@ export function createP2pGuest({
           if (ctrl.error) {
             clearTimeout(w.timer);
             httpWaiters.delete(ctrl.id);
+            w.reassembler?.reset();
             try {
               w.replyPort.postMessage({ error: ctrl.error });
               w.replyPort.close();
@@ -917,7 +990,12 @@ export function createP2pGuest({
           }
           w.meta = ctrl;
           if (ctrl.gzip) w.gzipped = true;
-          if (!ctrl.hasBody) void finishHttp(ctrl.id);
+          if (!ctrl.hasBody) {
+            w.body = new Uint8Array(0);
+            void finishHttp(ctrl.id);
+          } else if (w.body !== null) {
+            void finishHttp(ctrl.id);
+          }
           return;
         }
 
@@ -937,6 +1015,7 @@ export function createP2pGuest({
           const w = wsMap.get(ctrl.id);
           if (w) {
             wsMap.delete(ctrl.id);
+            w.reassembler?.reset();
             try {
               w.port.postMessage({
                 type: "close",
@@ -950,44 +1029,53 @@ export function createP2pGuest({
         }
       },
       onChunk: (frame) => {
-        if (!approved || destroyed) return;
+        if (destroyed) return;
+        if (!approved) {
+          disconnect("Unexpected pre-auth data frame.");
+          return;
+        }
 
         if (frame.type === FRAME_HTTP_RES) {
           const w = httpWaiters.get(frame.streamId);
           if (!w) return;
           if (frame.flags & FLAG_GZIP) w.gzipped = true;
-          if (w.totalBytes + frame.payload.byteLength > MAX_HTTP_RES_BYTES) {
+          let fullBody = null;
+          try {
+            fullBody = w.reassembler.push(frame.payload, Boolean(frame.flags & FLAG_FIN));
+          } catch (err) {
             clearTimeout(w.timer);
             httpWaiters.delete(frame.streamId);
             try {
-              w.replyPort.postMessage({ error: "P2P HTTP response exceeded size limit" });
+              w.replyPort.postMessage({
+                error: String(err?.message || "P2P HTTP response exceeded size limit"),
+              });
               w.replyPort.close();
             } catch {}
             return;
           }
-          if (frame.payload.byteLength) {
-            const copy = new Uint8Array(frame.payload.byteLength);
-            copy.set(frame.payload);
-            w.chunks.push(copy);
-            w.totalBytes += copy.byteLength;
+          if (fullBody !== null) {
+            w.body = fullBody;
+            if (w.meta) void finishHttp(frame.streamId);
           }
-          if (frame.flags & FLAG_FIN) void finishHttp(frame.streamId);
           return;
         }
 
         if (frame.type === FRAME_WS_DATA) {
           const w = wsMap.get(frame.streamId);
           if (!w) return;
-          if (w.chunkBytes + frame.payload.byteLength > MAX_WS_MSG_BYTES) {
+          let full = null;
+          try {
+            full = w.reassembler.push(frame.payload, Boolean(frame.flags & FLAG_FIN));
+          } catch (err) {
             wsMap.delete(frame.streamId);
-            w.chunks = [];
-            w.chunkBytes = 0;
+            const code = err?.code === "empty_chunk" ? 1002 : 1009;
+            const reason = String(err?.message || "WebSocket message too large");
             try {
-              w.port.postMessage({ type: "error", message: "WebSocket message exceeds maximum size" });
+              w.port.postMessage({ type: "error", message: reason });
               w.port.postMessage({
                 type: "close",
-                code: 1009,
-                reason: "WebSocket message too large",
+                code,
+                reason,
                 wasClean: false,
               });
               w.port.close();
@@ -995,21 +1083,12 @@ export function createP2pGuest({
             mux?.sendCtrl({
               op: "ws-close",
               id: frame.streamId,
-              code: 1009,
-              reason: "WebSocket message too large",
+              code,
+              reason,
             });
             return;
           }
-          if (frame.payload.byteLength) {
-            const copy = new Uint8Array(frame.payload.byteLength);
-            copy.set(frame.payload);
-            w.chunks.push(copy);
-            w.chunkBytes += copy.byteLength;
-          }
-          if (frame.flags & FLAG_FIN) {
-            const full = w.chunks.length === 1 ? w.chunks[0] : concatUint8Arrays(w.chunks, w.chunkBytes);
-            w.chunks = [];
-            w.chunkBytes = 0;
+          if (full !== null) {
             const isBin = Boolean(frame.flags & FLAG_BIN);
             if (isBin) {
               const buf = full.buffer.slice(full.byteOffset, full.byteOffset + full.byteLength);
@@ -1074,11 +1153,15 @@ export function createP2pGuest({
     return pc;
   }
 
-  function disconnect(reason = "Disconnected from host") {
+  function disconnect(reason = "Disconnected from host", { authFailed = false } = {}) {
     if (destroyed) return;
     destroyed = true;
     approved = false;
     pendingAuth = null;
+
+    if (authFailed) {
+      clearRoomSecretFromStorage(roomId, storage);
+    }
 
     clearConnectTimer();
     if (pingTimer) {
@@ -1108,6 +1191,7 @@ export function createP2pGuest({
 
     for (const w of httpWaiters.values()) {
       clearTimeout(w.timer);
+      w.reassembler?.reset();
       try {
         w.replyPort.postMessage({ error: reason });
         w.replyPort.close();
@@ -1116,6 +1200,7 @@ export function createP2pGuest({
     httpWaiters.clear();
 
     for (const w of wsMap.values()) {
+      w.reassembler?.reset();
       try {
         w.port.postMessage({ type: "close", code: 1001, reason, wasClean: false });
         w.port.close();
@@ -1138,7 +1223,7 @@ export function createP2pGuest({
     signalWs = null;
     etagCache.clear();
 
-    onDisconnected(reason);
+    onDisconnected(reason, { authFailed });
   }
 
   async function connect() {
@@ -1216,7 +1301,7 @@ export function createP2pGuest({
 
         if (payload.type === "approval-denied") {
           if (approved) return;
-          disconnect(payload.reason || "Host declined your join request.");
+          disconnect(formatApprovalDeniedReason(payload.reason));
           return;
         }
 
@@ -1226,7 +1311,9 @@ export function createP2pGuest({
             return;
           }
           if (typeof payload.sdp !== "string" || !extractSdpFingerprints(payload.sdp)) {
-            disconnect("Host offer is missing a valid SHA-256 DTLS fingerprint.");
+            disconnect("Host offer is missing a valid SHA-256 DTLS fingerprint.", {
+              authFailed: true,
+            });
             return;
           }
           // Post-approval TURN delivery from signaling server
@@ -1293,7 +1380,10 @@ export function createP2pGuest({
 
       if (msg.type === "error") {
         if (!approved) {
-          disconnect(msg.message || msg.code || "Host is offline or room is no longer active.");
+          const authFailed = msg.code === "unauthorized" || msg.code === "suspended";
+          disconnect(msg.message || msg.code || "Host is offline or room is no longer active.", {
+            authFailed,
+          });
         }
       }
     };
@@ -1311,6 +1401,10 @@ export function createP2pGuest({
       }
       if (signalWs === ws) signalWs = null;
       if (!approved && !destroyed) {
+        if (ev?.code === 4403) {
+          disconnect("Suspended for policy violation.", { authFailed: true });
+          return;
+        }
         const msg =
           ev?.code === 4003
             ? "Removed by host."

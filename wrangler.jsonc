@@ -5,14 +5,35 @@
   "main": "site-worker.js",
   "compatibility_date": "2026-12-01",
   "routes": [
+    // Uncomment once sandbox.livemd.page DNS is configured
+    // { "pattern": "sandbox.livemd.page", "custom_domain": true },
     { "pattern": "livemd.page", "custom_domain": true }
   ],
   "vars": {
-    "ALLOW_INDEXING": "1"
+    "ALLOW_INDEXING": "1",
+    "SANDBOX_HOSTS": "sandbox.livemd.page",
+    "SANDBOX_ORIGIN": "https://sandbox.livemd.page",
+    "PRIMARY_ORIGIN": "https://livemd.page"
   },
   "assets": {
     "directory": "./.dist-prod",
     "binding": "ASSETS",
-    "run_worker_first": ["/", "/index.html", "/terms", "/terms/", "/terms.html", "/s/*", "/livebook", "/livebook/*"]
+    "run_worker_first": [
+      "/",
+      "/index.html",
+      "/runtime_config.js",
+      "/terms",
+      "/terms/",
+      "/terms.html",
+      "/privacy",
+      "/privacy/",
+      "/abuse",
+      "/abuse/",
+      "/robots.txt",
+      "/.well-known/security.txt",
+      "/s/*",
+      "/livebook",
+      "/livebook/*"
+    ]
   }
 }

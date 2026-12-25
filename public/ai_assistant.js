@@ -1,21 +1,33 @@
 // ============================================================================
-// BYOK AI Notebook Assistant + Optional AF_VSOCK :4099 LLM Bridge
+// BYOK AI Notebook Assistant + Optional AF_VSOCK 4099 LLM Bridge
 // Tailored for Livebook (.livemd, Elixir 1.20, Kino, Nx/Axon/Bumblebee, Pythonx 3.13)
 //
 // Security notes
-//   - API keys stay in host browser storage (sessionStorage by default,
-//     optional opt-in localStorage) and are NEVER written to /home/user OPFS,
-//     .livemd files, or guest WebAssembly memory.
-//   - Untrusted notebooks execute in the same browser origin as host-stored AI
-//     keys, so only evaluate untrusted notebooks in a clean session without
-//     saved API keys.
-//   - Direct browser fetch() to provider endpoints with credentials omitted and
-//     redirect error (zero proxy backend).
-//   - Strict URL validation on custom endpoints and strict HexDocs allowlist
+//   - API keys are strictly RAM-only in closure memory and are NEVER written
+//     to localStorage, sessionStorage, /home/user OPFS, .livemd files, or
+//     guest WebAssembly memory. Legacy persisted key entries are actively purged.
+//   - Built-in provider base URLs are pinned to official endpoints and cannot
+//     be mutated via setConfig or persisted settings.
+//   - API keys and the optional AF_VSOCK 4099 LLM Bridge are hard-disabled
+//     whenever trustStore denies API keys or P2P live sharing is active.
+//   - Direct browser fetch() to provider endpoints with credentials omitted,
+//     redirect error, and bounded response size caps.
+//   - Canonical SSRF validation via url_ssrf.js and strict HexDocs allowlist
 //     (https://hexdocs.pm/<pkg>/llms.txt, sitemap.xml, README.md, *.md).
-//   - Optional AF_VSOCK :4099 LLM Bridge is disabled by default and strips host
-//     secrets from upstream responses and error messages.
+//   - Clean DOM construction only (zero HTML injection sinks).
 // ============================================================================
+
+import {
+  BLOCKED_SECRET_QUERY_PARAMS,
+  checkBlockedHost,
+  extractRawHostname,
+  hasPathTraversal,
+  hasTrailingDotHostname,
+  isLoopbackHost,
+  isSameOriginTarget,
+} from "./url_ssrf.js";
+
+export { isLoopbackHost, hasPathTraversal };
 
 const utf8Enc = new TextEncoder();
 const utf8Dec = new TextDecoder();
@@ -23,9 +35,12 @@ const utf8Dec = new TextDecoder();
 export const LLM_REQUEST_TIMEOUT_MS = 300000;
 export const LLM_BRIDGE_PORT = 4099;
 export const DEFAULT_BRIDGE_MAX_BODY_BYTES = 16 * 1024 * 1024;
+export const MAX_PROVIDER_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_TOOL_RESULT_CHARS = 24000;
 const MAX_HEXDOCS_BYTES = 256 * 1024;
 const MAX_AGENTS_MD_CHARS = 16384;
+const MAX_TRAILER_LINES = 64;
+const MAX_TRAILER_BYTES = 16384;
 const MAX_STEP_LIMIT_MESSAGE = "Stopped after reaching the maximum tool step limit.";
 
 const SETTINGS_STORAGE_KEY = "livemd_ai_settings_v1";
@@ -127,22 +142,6 @@ export const DEFAULT_FORMAT_BY_PROVIDER = Object.freeze({
 
 const VERSION_SEGMENT_RE = /\/v\d+(?:alpha\d*|beta\d*)?(?:\/|$)/i;
 
-const BLOCKED_METADATA_HOSTS = Object.freeze([
-  "metadata.google.internal",
-  "metadata.goog",
-  "instance-data",
-  "metadata.azure.internal",
-]);
-
-const BLOCKED_SECRET_QUERY_PARAMS = new Set([
-  "key",
-  "api_key",
-  "apikey",
-  "x-goog-api-key",
-  "token",
-  "access_token",
-]);
-
 const DEFAULT_BRIDGE_ALLOWED_METHODS = Object.freeze(["GET", "POST", "HEAD"]);
 
 const STRIP_REQUEST_HEADERS = new Set([
@@ -188,257 +187,6 @@ const STRIP_RESPONSE_HEADERS = new Set([
 // URL, Host, Traversal, and HexDocs Security Validation
 // ============================================================================
 
-export function isLoopbackHost(hostname) {
-  if (typeof hostname !== "string") return false;
-  const h = hostname.toLowerCase();
-  if (h.endsWith(".")) return false;
-  return h === "127.0.0.1" || h === "localhost" || h === "[::1]" || h === "::1";
-}
-
-function normalizeHostname(hostname) {
-  return String(hostname || "").toLowerCase().replace(/\.+$/, "");
-}
-
-function extractRawHostname(rawUrl) {
-  const m = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/([^/?#]*)/.exec(String(rawUrl || ""));
-  if (!m) return "";
-  let authority = m[1];
-  const atIdx = authority.lastIndexOf("@");
-  if (atIdx !== -1) authority = authority.slice(atIdx + 1);
-  if (authority.startsWith("[")) {
-    const closeIdx = authority.indexOf("]");
-    return closeIdx !== -1 ? authority.slice(0, closeIdx + 1) : authority;
-  }
-  const colonIdx = authority.indexOf(":");
-  return colonIdx !== -1 ? authority.slice(0, colonIdx) : authority;
-}
-
-function parseIpv4Octets(hostname) {
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
-  if (!m) return null;
-  const octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
-  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
-  return octets;
-}
-
-function parseIpv6Groups(hostname) {
-  let raw = String(hostname || "").toLowerCase();
-  if (raw.startsWith("[") && raw.endsWith("]")) {
-    raw = raw.slice(1, -1);
-  }
-  if (!raw || !raw.includes(":") || raw.includes("%")) return null;
-
-  let tailGroups = [];
-  const lastColon = raw.lastIndexOf(":");
-  const tail = raw.slice(lastColon + 1);
-  if (tail.includes(".")) {
-    const octets = parseIpv4Octets(tail);
-    if (!octets) return null;
-    tailGroups = [(octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]];
-    raw = raw.slice(0, lastColon);
-    if (raw.endsWith(":")) raw += ":";
-  }
-
-  const targetCount = 8 - tailGroups.length;
-  const halves = raw.split("::");
-  if (halves.length > 2) return null;
-
-  const parsePart = (part) => {
-    if (!part) return [];
-    const segs = part.split(":");
-    const out = [];
-    for (const seg of segs) {
-      if (!/^[0-9a-f]{1,4}$/.test(seg)) return null;
-      out.push(parseInt(seg, 16));
-    }
-    return out;
-  };
-
-  let groups;
-  if (halves.length === 2) {
-    const left = parsePart(halves[0]);
-    const right = parsePart(halves[1]);
-    if (!left || !right) return null;
-    const missing = targetCount - left.length - right.length;
-    if (missing < 1) return null;
-    groups = [...left, ...new Array(missing).fill(0), ...right, ...tailGroups];
-  } else {
-    const all = parsePart(halves[0]);
-    if (!all || all.length !== targetCount) return null;
-    groups = [...all, ...tailGroups];
-  }
-  return groups.length === 8 ? groups : null;
-}
-
-function extractEmbeddedIpv4(ipv6) {
-  const isIpv4Mapped =
-    ipv6[0] === 0 &&
-    ipv6[1] === 0 &&
-    ipv6[2] === 0 &&
-    ipv6[3] === 0 &&
-    ipv6[4] === 0 &&
-    ipv6[5] === 0xffff;
-  const isCanonicalLoopback =
-    ipv6[0] === 0 &&
-    ipv6[1] === 0 &&
-    ipv6[2] === 0 &&
-    ipv6[3] === 0 &&
-    ipv6[4] === 0 &&
-    ipv6[5] === 0 &&
-    ipv6[6] === 0 &&
-    ipv6[7] === 1;
-  const isIpv4Compatible =
-    !isCanonicalLoopback &&
-    ipv6[0] === 0 &&
-    ipv6[1] === 0 &&
-    ipv6[2] === 0 &&
-    ipv6[3] === 0 &&
-    ipv6[4] === 0 &&
-    ipv6[5] === 0;
-  const isIpv4Translated =
-    ipv6[0] === 0 &&
-    ipv6[1] === 0 &&
-    ipv6[2] === 0 &&
-    ipv6[3] === 0 &&
-    ipv6[4] === 0xffff &&
-    ipv6[5] === 0;
-  const isNat64WellKnown =
-    ipv6[0] === 0x0064 &&
-    ipv6[1] === 0xff9b &&
-    ipv6[2] === 0 &&
-    ipv6[3] === 0 &&
-    ipv6[4] === 0 &&
-    ipv6[5] === 0;
-
-  if (isIpv4Mapped || isIpv4Compatible || isIpv4Translated || isNat64WellKnown) {
-    return [
-      (ipv6[6] >> 8) & 0xff,
-      ipv6[6] & 0xff,
-      (ipv6[7] >> 8) & 0xff,
-      ipv6[7] & 0xff,
-    ];
-  }
-  return null;
-}
-
-function checkBlockedHost(hostname) {
-  const lower = String(hostname || "").toLowerCase();
-  const normalized = normalizeHostname(lower);
-
-  for (const blocked of BLOCKED_METADATA_HOSTS) {
-    if (normalized === blocked || normalized.endsWith(`.${blocked}`)) {
-      return `Endpoint URL must not target cloud metadata host (${blocked}).`;
-    }
-  }
-
-  const ipv4 = parseIpv4Octets(normalized);
-  if (ipv4) {
-    const [a, b] = ipv4;
-    if (a === 0) {
-      return "Endpoint URL must not target an unspecified address (0.0.0.0/8).";
-    }
-    if (a === 169 && b === 254) {
-      return "Endpoint URL must not target a link-local or cloud metadata address (169.254.0.0/16).";
-    }
-    return null;
-  }
-
-  const ipv6 = parseIpv6Groups(lower);
-  if (ipv6) {
-    if (ipv6.every((g) => g === 0)) {
-      return "Endpoint URL must not target the unspecified IPv6 address.";
-    }
-    if ((ipv6[0] & 0xffc0) === 0xfe80) {
-      return "Endpoint URL must not target a link-local IPv6 address.";
-    }
-    if (
-      ipv6[0] === 0xfd00 &&
-      ipv6[1] === 0x0ec2 &&
-      ipv6[2] === 0 &&
-      ipv6[3] === 0 &&
-      ipv6[4] === 0 &&
-      ipv6[5] === 0 &&
-      ipv6[6] === 0 &&
-      ipv6[7] === 0x0254
-    ) {
-      return "Endpoint URL must not target a cloud metadata IPv6 address.";
-    }
-    const embedded = extractEmbeddedIpv4(ipv6);
-    if (embedded) {
-      const [a, b] = embedded;
-      if (a === 0 || a === 127 || (a === 169 && b === 254)) {
-        return "Endpoint URL must not target an IPv6-embedded reserved address.";
-      }
-    }
-  }
-  return null;
-}
-
-function isLoopbackAlias(hostname) {
-  if (typeof hostname !== "string") return false;
-  const lower = hostname.toLowerCase();
-  const normalized = normalizeHostname(lower);
-  if (normalized === "localhost" || normalized.endsWith(".localhost")) return true;
-  const ipv4 = parseIpv4Octets(normalized);
-  if (ipv4 && ipv4[0] === 127) return true;
-  const ipv6 = parseIpv6Groups(lower);
-  if (ipv6) {
-    if (
-      ipv6[0] === 0 &&
-      ipv6[1] === 0 &&
-      ipv6[2] === 0 &&
-      ipv6[3] === 0 &&
-      ipv6[4] === 0 &&
-      ipv6[5] === 0 &&
-      ipv6[6] === 0 &&
-      ipv6[7] === 1
-    ) {
-      return true;
-    }
-    const embedded = extractEmbeddedIpv4(ipv6);
-    if (embedded && embedded[0] === 127) return true;
-  }
-  return false;
-}
-
-function effectivePort(parsedUrl) {
-  if (parsedUrl.port) return parsedUrl.port;
-  if (parsedUrl.protocol === "https:") return "443";
-  if (parsedUrl.protocol === "http:") return "80";
-  return "";
-}
-
-export function hasPathTraversal(rawPath) {
-  if (!rawPath || !rawPath.startsWith("/")) return true;
-
-  const hasBad = (s) =>
-    s.includes("\\") ||
-    s.includes("\0") ||
-    s.includes("..") ||
-    s.split("/").some((seg) => seg === "." || seg === "..");
-
-  if (hasBad(rawPath)) return true;
-
-  let cur = rawPath;
-  let converged = false;
-  for (let pass = 0; pass < 4; pass++) {
-    let next;
-    try {
-      next = decodeURIComponent(cur);
-    } catch {
-      return true;
-    }
-    if (hasBad(next)) return true;
-    if (next === cur) {
-      converged = true;
-      break;
-    }
-    cur = next;
-  }
-
-  return !converged;
-}
-
 export function validateEndpointUrl(rawUrl, options = {}) {
   if (typeof rawUrl !== "string") {
     return { ok: false, error: "Endpoint URL must be a string." };
@@ -477,17 +225,24 @@ export function validateEndpointUrl(rawUrl, options = {}) {
     };
   }
 
-  const blockedHostError = checkBlockedHost(parsed.hostname);
+  const rawHostname = extractRawHostname(trimmed);
+  if (rawHostname.includes("%") || parsed.hostname.includes("%")) {
+    return { ok: false, error: "Endpoint URL must not contain an IPv6 zone identifier." };
+  }
+  if (hasTrailingDotHostname(rawHostname) || hasTrailingDotHostname(parsed.hostname)) {
+    return { ok: false, error: "Endpoint URL hostname must not end with a trailing dot." };
+  }
+
+  const blockedHostError = checkBlockedHost(parsed.hostname) || checkBlockedHost(rawHostname);
   if (blockedHostError) {
     return { ok: false, error: blockedHostError };
   }
 
-  const rawHostname = extractRawHostname(trimmed);
   const loopback = isLoopbackHost(parsed.hostname) && isLoopbackHost(rawHostname);
   if (parsed.protocol === "http:" && !loopback) {
     return {
       ok: false,
-      error: "Insecure http:// endpoints are only allowed for localhost or 127.0.0.1.",
+      error: "Insecure http:// endpoints are only allowed for localhost, 127.0.0.1, or [::1].",
     };
   }
 
@@ -522,26 +277,8 @@ export function validateEndpointUrl(rawUrl, options = {}) {
         ? location.origin
         : null;
 
-  if (selfOrigin && selfOrigin !== "null") {
-    if (parsed.origin === selfOrigin) {
-      return { ok: false, error: "Endpoint URL cannot match the host origin." };
-    }
-    try {
-      const selfParsed = new URL(selfOrigin);
-      if (
-        parsed.protocol === selfParsed.protocol &&
-        effectivePort(parsed) === effectivePort(selfParsed)
-      ) {
-        if (normalizeHostname(parsed.hostname) === normalizeHostname(selfParsed.hostname)) {
-          return { ok: false, error: "Endpoint URL cannot match the host origin." };
-        }
-        if (isLoopbackAlias(parsed.hostname) && isLoopbackAlias(selfParsed.hostname)) {
-          return { ok: false, error: "Endpoint URL cannot target the host local port." };
-        }
-      }
-    } catch {
-      // Ignore unparseable selfOrigin
-    }
+  if (selfOrigin && selfOrigin !== "null" && isSameOriginTarget(parsed, selfOrigin)) {
+    return { ok: false, error: "Endpoint URL cannot match the host origin." };
   }
 
   const normPathname = parsed.pathname.replace(/\/+$/, "");
@@ -1466,6 +1203,21 @@ export function isSensitiveLivebookPath(guestPath) {
   );
 }
 
+export function isLocalMountGuestPath(guestPath) {
+  const raw = String(guestPath || "").trim();
+  const norm = normalizeGuestPath(raw, "/home/user");
+  return (
+    norm === "/mnt/local" ||
+    norm.startsWith("/mnt/local/") ||
+    norm === "/home/user/local" ||
+    norm.startsWith("/home/user/local/") ||
+    raw === "/mnt/local" ||
+    raw.startsWith("/mnt/local/") ||
+    raw === "/home/user/local" ||
+    raw.startsWith("/home/user/local/")
+  );
+}
+
 export function validateShellCwd(rawCwd) {
   const raw = rawCwd === undefined || rawCwd === null || rawCwd === "" ? "/home/user" : String(rawCwd);
   if (UNSAFE_SHELL_CWD_RE.test(raw)) {
@@ -1474,12 +1226,18 @@ export function validateShellCwd(rawCwd) {
   if (isSensitiveLivebookPath(raw)) {
     throw new Error("Shell working directory inside /home/user/.livebook is restricted.");
   }
+  if (isLocalMountGuestPath(raw)) {
+    throw new Error("Shell working directory inside /mnt/local is restricted.");
+  }
   const cwd = normalizeGuestPath(raw, "/home/user");
   if (UNSAFE_SHELL_CWD_RE.test(cwd)) {
     throw new Error("Shell working directory contains forbidden characters.");
   }
   if (isSensitiveLivebookPath(cwd)) {
     throw new Error("Shell working directory inside /home/user/.livebook is restricted.");
+  }
+  if (isLocalMountGuestPath(cwd)) {
+    throw new Error("Shell working directory inside /mnt/local is restricted.");
   }
   return cwd;
 }
@@ -1517,7 +1275,11 @@ function truncateForLlm(text, maxChars = MAX_TOOL_RESULT_CHARS) {
 export async function loadAgentsContext(callHostRpc) {
   if (typeof callHostRpc !== "function") return "";
   try {
-    const raw = await callHostRpc("readFile", { path: "/home/user/AGENTS.md", denyLivebookData: true });
+    const raw = await callHostRpc("readFile", {
+      path: "/home/user/AGENTS.md",
+      denyLivebookData: true,
+      allowLocalMount: false,
+    });
     const text = decodeGuestBytes(raw).trim();
     if (!text) return "";
     return text.length > MAX_AGENTS_MD_CHARS
@@ -1662,6 +1424,7 @@ async function fetchProviderJson({
   apiKey = "",
   signal = null,
   timeoutMs = LLM_REQUEST_TIMEOUT_MS,
+  maxResponseBytes = MAX_PROVIDER_RESPONSE_BYTES,
   fetchImpl = globalThis.fetch.bind(globalThis),
 }) {
   throwIfAborted(signal);
@@ -1699,7 +1462,11 @@ async function fetchProviderJson({
       body: JSON.stringify(request.body),
       signal: controller.signal,
     });
-    const rawText = await res.text();
+    const readOut = await readBoundedResponseText(res, maxResponseBytes);
+    if (!readOut.ok) {
+      throw new Error(`Provider response exceeded the ${maxResponseBytes} byte limit.`);
+    }
+    const rawText = readOut.text;
     let data = null;
     try {
       data = rawText ? JSON.parse(rawText) : null;
@@ -1800,13 +1567,23 @@ export async function runAgentTurn({
         if (isSensitiveLivebookPath(rawDir)) {
           throw new Error("Access to /home/user/.livebook is restricted.");
         }
+        if (isLocalMountGuestPath(rawDir)) {
+          throw new Error("Access to /mnt/local is restricted for AI tools.");
+        }
         const dir = normalizeGuestPath(rawDir, "/home/user");
         if (isSensitiveLivebookPath(dir)) {
           throw new Error("Access to /home/user/.livebook is restricted.");
         }
-        const entries = await callHostRpc("listDir", { dir, denyLivebookData: true });
+        if (isLocalMountGuestPath(dir)) {
+          throw new Error("Access to /mnt/local is restricted for AI tools.");
+        }
+        const entries = await callHostRpc("listDir", {
+          dir,
+          denyLivebookData: true,
+          allowLocalMount: false,
+        });
         const filtered = Array.isArray(entries)
-          ? entries.filter((e) => e?.name !== ".livebook")
+          ? entries.filter((e) => e?.name !== ".livebook" && e?.name !== "local")
           : entries;
         result = { dir, entries: filtered };
       } else if (name === "read_file") {
@@ -1814,11 +1591,21 @@ export async function runAgentTurn({
         if (isSensitiveLivebookPath(safeArgs.path)) {
           throw new Error("Reading /home/user/.livebook secrets is restricted.");
         }
+        if (isLocalMountGuestPath(safeArgs.path)) {
+          throw new Error("Reading files under /mnt/local is restricted for AI tools.");
+        }
         const target = normalizeGuestPath(safeArgs.path, "/home/user");
         if (isSensitiveLivebookPath(target)) {
           throw new Error("Reading /home/user/.livebook secrets is restricted.");
         }
-        const raw = await callHostRpc("readFile", { path: target, denyLivebookData: true });
+        if (isLocalMountGuestPath(target)) {
+          throw new Error("Reading files under /mnt/local is restricted for AI tools.");
+        }
+        const raw = await callHostRpc("readFile", {
+          path: target,
+          denyLivebookData: true,
+          allowLocalMount: false,
+        });
         result = { path: target, content: decodeGuestBytes(raw) };
       } else if (name === "write_file") {
         if (readOnlyMode) throw new Error("Workspace is in read-only mode.");
@@ -1829,12 +1616,23 @@ export async function runAgentTurn({
         if (isSensitiveLivebookPath(safeArgs.path)) {
           throw new Error("Writing inside /home/user/.livebook is restricted.");
         }
+        if (isLocalMountGuestPath(safeArgs.path)) {
+          throw new Error("Writing inside /mnt/local is restricted for AI tools.");
+        }
         const target = normalizeGuestPath(safeArgs.path, "/home/user");
         if (isSensitiveLivebookPath(target)) {
           throw new Error("Writing inside /home/user/.livebook is restricted.");
         }
+        if (isLocalMountGuestPath(target)) {
+          throw new Error("Writing inside /mnt/local is restricted for AI tools.");
+        }
         const bytes = utf8Enc.encode(safeArgs.content);
-        await callHostRpc("writeFile", { path: target, bytes, denyLivebookData: true });
+        await callHostRpc("writeFile", {
+          path: target,
+          bytes,
+          denyLivebookData: true,
+          allowLocalMount: false,
+        });
         result = { ok: true, path: target, bytes: bytes.byteLength };
       } else if (name === "create_notebook") {
         if (readOnlyMode) throw new Error("Workspace is in read-only mode.");
@@ -1846,6 +1644,9 @@ export async function runAgentTurn({
         if (isSensitiveLivebookPath(rawPath)) {
           throw new Error("Cannot create notebooks inside /home/user/.livebook.");
         }
+        if (isLocalMountGuestPath(rawPath)) {
+          throw new Error("Cannot create notebooks inside /mnt/local.");
+        }
         let target = normalizeGuestPath(rawPath, "/home/user");
         if (!target.toLowerCase().endsWith(".livemd")) {
           target = `${target}.livemd`;
@@ -1853,8 +1654,16 @@ export async function runAgentTurn({
         if (isSensitiveLivebookPath(target)) {
           throw new Error("Cannot create notebooks inside /home/user/.livebook.");
         }
+        if (isLocalMountGuestPath(target)) {
+          throw new Error("Cannot create notebooks inside /mnt/local.");
+        }
         const bytes = utf8Enc.encode(safeArgs.content);
-        await callHostRpc("writeFile", { path: target, bytes, denyLivebookData: true });
+        await callHostRpc("writeFile", {
+          path: target,
+          bytes,
+          denyLivebookData: true,
+          allowLocalMount: false,
+        });
         let opened = false;
         if (safeArgs.open !== false && typeof onOpenNotebook === "function") {
           await onOpenNotebook(target);
@@ -2077,6 +1886,18 @@ function normalizeBodyBytes(body) {
   return utf8Enc.encode(JSON.stringify(body));
 }
 
+function collectConnectionTokens(headerEntries) {
+  const tokens = new Set();
+  for (const [name, value] of headerEntries) {
+    if (String(name || "").toLowerCase() !== "connection") continue;
+    for (const part of String(value ?? "").split(",")) {
+      const tok = part.trim().toLowerCase();
+      if (tok) tokens.add(tok);
+    }
+  }
+  return tokens;
+}
+
 function sanitizeResponseHeaders(resHeaders, apiKey) {
   const safe = {};
   if (!resHeaders) return safe;
@@ -2084,9 +1905,10 @@ function sanitizeResponseHeaders(resHeaders, apiKey) {
     typeof resHeaders.entries === "function"
       ? Array.from(resHeaders.entries())
       : Object.entries(resHeaders);
+  const connTokens = collectConnectionTokens(entries);
   for (const [name, value] of entries) {
     const lk = String(name || "").toLowerCase();
-    if (!lk || STRIP_RESPONSE_HEADERS.has(lk)) continue;
+    if (!lk || STRIP_RESPONSE_HEADERS.has(lk) || connTokens.has(lk)) continue;
     safe[lk] = redactSecrets(String(value ?? "").replace(/[\r\n\0]+/g, " "), apiKey);
   }
   return safe;
@@ -2159,6 +1981,7 @@ async function readBoundedResponseText(res, maxBytes) {
  */
 export function createLlmBridgeHandler({
   getConfig,
+  isBlocked = null,
   fetchImpl = globalThis.fetch.bind(globalThis),
   maxBodyBytes = DEFAULT_BRIDGE_MAX_BODY_BYTES,
   allowedMethods = DEFAULT_BRIDGE_ALLOWED_METHODS,
@@ -2187,12 +2010,27 @@ export function createLlmBridgeHandler({
     body = null,
     signal = null,
   } = {}) {
+    if (typeof isBlocked === "function") {
+      const blockedReason = isBlocked();
+      if (blockedReason) {
+        return buildJsonBridgeResponse(403, {
+          error:
+            typeof blockedReason === "string" && blockedReason
+              ? blockedReason
+              : "AI Bridge is blocked in the current session.",
+        });
+      }
+    }
+
     const upperMethod = String(method || "").toUpperCase();
     const rootCfg = await resolveConfig(null);
     const enabled = Boolean(rootCfg && (rootCfg.bridgeEnabled === true || rootCfg.enabled === true));
     if (!enabled) {
       return buildJsonBridgeResponse(403, {
-        error: "AI Bridge is disabled. Enable it in AI Assistant settings.",
+        error:
+          typeof rootCfg?.blockedReason === "string" && rootCfg.blockedReason
+            ? rootCfg.blockedReason
+            : "AI Bridge is disabled. Enable it in AI Assistant settings.",
       });
     }
 
@@ -2256,15 +2094,19 @@ export function createLlmBridgeHandler({
       providerCfg.bridgeEnabled !== false && providerCfg.enabled !== false && enabled;
     if (!providerEnabled) {
       return buildJsonBridgeResponse(403, {
-        error: "AI Bridge is disabled. Enable it in AI Assistant settings.",
+        error:
+          typeof providerCfg?.blockedReason === "string" && providerCfg.blockedReason
+            ? providerCfg.blockedReason
+            : "AI Bridge is disabled. Enable it in AI Assistant settings.",
       });
     }
 
     const preset = DEFAULT_PROVIDERS[targetProvider] || DEFAULT_PROVIDERS.custom;
+    // Pin built-in providers to their official upstream endpoint
     const rawBaseUrl =
-      (typeof providerCfg.baseUrl === "string" && providerCfg.baseUrl.trim()) ||
-      preset.baseUrl ||
-      routeMeta.baseUrl;
+      targetProvider === "custom"
+        ? (typeof providerCfg.baseUrl === "string" && providerCfg.baseUrl.trim()) || ""
+        : preset.baseUrl || routeMeta.baseUrl;
     if (!rawBaseUrl) {
       return buildJsonBridgeResponse(403, {
         error: "No upstream endpoint URL is configured for this provider.",
@@ -2302,7 +2144,19 @@ export function createLlmBridgeHandler({
       return buildJsonBridgeResponse(403, { error: "Invalid upstream URL." });
     }
 
-    if (upstreamUrl.origin !== urlCheck.origin) {
+    const targetBasePath = urlCheck.pathname;
+    const targetProtocol = urlCheck.parsed.protocol;
+    const requiredBasePrefix = targetBasePath === "" ? "/" : `${targetBasePath}/`;
+    const pathContained =
+      targetBasePath === ""
+        ? upstreamUrl.pathname.startsWith("/")
+        : upstreamUrl.pathname === targetBasePath ||
+          upstreamUrl.pathname.startsWith(requiredBasePrefix);
+    const protocolAllowed =
+      upstreamUrl.protocol === targetProtocol &&
+      (upstreamUrl.protocol === "https:" || (upstreamUrl.protocol === "http:" && urlCheck.isLoopback));
+
+    if (!protocolAllowed || upstreamUrl.origin !== urlCheck.origin || !pathContained) {
       return buildJsonBridgeResponse(403, { error: "Upstream origin escape rejected." });
     }
 
@@ -2313,10 +2167,11 @@ export function createLlmBridgeHandler({
         : Array.isArray(headers)
           ? headers
           : Object.entries(headers || {});
+    const connTokens = collectConnectionTokens(inHeaderEntries);
 
     for (const [k, v] of inHeaderEntries) {
       const lk = String(k || "").toLowerCase();
-      if (!lk || STRIP_REQUEST_HEADERS.has(lk)) continue;
+      if (!lk || STRIP_REQUEST_HEADERS.has(lk) || connTokens.has(lk)) continue;
       try {
         outHeaders.append(k, String(v));
       } catch {
@@ -2450,7 +2305,7 @@ class VsockStreamBuffer {
     this.eof = false;
   }
 
-  async readUntil(marker, maxBytes) {
+  async readUntil(marker, maxBytes, { eofErrorOnPartial = false } = {}) {
     while (true) {
       const idx = indexOfBytes(this.buf, marker);
       if (idx !== -1) {
@@ -2462,10 +2317,18 @@ class VsockStreamBuffer {
       if (this.buf.length > maxBytes) {
         throw Object.assign(new Error("Header too large"), { code: "HEADER_TOO_LARGE" });
       }
-      if (this.eof) return this.buf.length === 0 ? null : null;
+      if (this.eof) {
+        if (eofErrorOnPartial && this.buf.length > 0) {
+          throw Object.assign(new Error("Unexpected EOF"), { code: "UNEXPECTED_EOF" });
+        }
+        return null;
+      }
       const { value, done } = await this.reader.read();
       if (done) {
         this.eof = true;
+        if (eofErrorOnPartial && this.buf.length > 0) {
+          throw Object.assign(new Error("Unexpected EOF"), { code: "UNEXPECTED_EOF" });
+        }
         return null;
       }
       if (value && value.byteLength > 0) {
@@ -2493,25 +2356,29 @@ class VsockStreamBuffer {
   }
 }
 
-function parseHttpHead(rawHead) {
-  const text = latin1Dec(rawHead);
+export function parseHttpHead(rawHead) {
+  const bytes = rawHead instanceof Uint8Array ? rawHead : latin1Enc(String(rawHead || ""));
+  const text = latin1Dec(bytes);
+  const withoutCrlf = text.replace(/\r\n/g, "");
+  if (withoutCrlf.includes("\r") || withoutCrlf.includes("\n")) {
+    return { error: "Bare CR or LF in HTTP request head." };
+  }
   const lines = text.split("\r\n");
-  const reqLine = /^([A-Z]+) ([^\s\r\n]+) HTTP\/1\.([01])$/.exec(lines[0] || "");
+  if (!lines.length || !lines[0]) return { error: "Empty request line." };
+  const reqLine = /^([A-Z]+) ([^\s\r\n]+) HTTP\/1\.([01])$/.exec(lines[0]);
   if (!reqLine) return { error: "Malformed HTTP request line." };
 
   const method = reqLine[1];
   const rawTarget = reqLine[2];
   const httpMinor = Number(reqLine[3]);
   const headers = [];
+  const headerMap = new Map();
   let contentLength = null;
-  let isChunked = false;
-  let hasTe = false;
-  let hasCl = false;
-  let wantsClose = httpMinor === 0;
   let expectsContinue = false;
 
   for (let i = 1; i < lines.length; i++) {
     const line = lines[i];
+    if (!line) return { error: "Empty line inside HTTP headers." };
     const colon = line.indexOf(":");
     if (colon <= 0) return { error: "Malformed HTTP header." };
     const name = line.slice(0, colon);
@@ -2519,56 +2386,113 @@ function parseHttpHead(rawHead) {
     const val = line.slice(colon + 1).trim();
     const lk = name.toLowerCase();
     headers.push([name, val]);
-    if (lk === "content-length") {
-      hasCl = true;
-      if (!/^\d+$/.test(val)) return { error: "Invalid Content-Length." };
-      const parsed = Number(val);
-      if (contentLength !== null && contentLength !== parsed) {
-        return { error: "Conflicting Content-Length headers." };
-      }
-      contentLength = parsed;
-    } else if (lk === "transfer-encoding") {
-      hasTe = true;
-      if (val.toLowerCase() !== "chunked") return { error: "Unsupported Transfer-Encoding." };
-      isChunked = true;
-    } else if (lk === "connection") {
-      const tokens = val.toLowerCase().split(",").map((t) => t.trim());
-      if (tokens.includes("close")) wantsClose = true;
-      if (httpMinor === 0 && tokens.includes("keep-alive")) wantsClose = false;
-    } else if (lk === "expect" && val.toLowerCase().includes("100-continue")) {
+    const list = headerMap.get(lk);
+    if (list) list.push(val);
+    else headerMap.set(lk, [val]);
+    if (lk === "expect" && val.toLowerCase().includes("100-continue")) {
       expectsContinue = true;
     }
   }
 
-  if (hasTe && hasCl) {
+  if (httpMinor >= 1) {
+    const hostValues = headerMap.get("host") || [];
+    if (hostValues.length !== 1) {
+      return { error: "HTTP/1.1 requires exactly one Host header." };
+    }
+    const hostVal = hostValues[0];
+    if (!hostVal || /[\u0000-\u0020\u007f/?#@\\]/.test(hostVal)) {
+      return { error: "Invalid Host header." };
+    }
+  }
+
+  const connTokens = new Set();
+  for (const v of headerMap.get("connection") || []) {
+    for (const tok of v.split(",")) {
+      const t = tok.trim().toLowerCase();
+      if (t) connTokens.add(t);
+    }
+  }
+  const keepAlive = httpMinor >= 1 ? !connTokens.has("close") : connTokens.has("keep-alive");
+
+  const teValues = headerMap.get("transfer-encoding") || [];
+  const clValues = headerMap.get("content-length") || [];
+  if (teValues.length > 0 && clValues.length > 0) {
     return { error: "Conflicting Transfer-Encoding and Content-Length headers." };
+  }
+
+  let isChunked = false;
+  if (teValues.length > 0) {
+    const teTokens = [];
+    for (const v of teValues) {
+      for (const tok of v.split(",")) {
+        const t = tok.trim().toLowerCase();
+        if (t) teTokens.push(t);
+      }
+    }
+    if (teTokens.length !== 1 || teTokens[0] !== "chunked") {
+      return { error: "Unsupported Transfer-Encoding (only chunked is allowed)." };
+    }
+    isChunked = true;
+  }
+
+  if (!isChunked && clValues.length > 0) {
+    for (const rawCl of clValues) {
+      const trimmed = rawCl.trim();
+      if (!/^\d+$/.test(trimmed)) return { error: "Invalid Content-Length." };
+      const parsed = Number(trimmed);
+      if (!Number.isSafeInteger(parsed)) return { error: "Content-Length overflow." };
+      if (contentLength !== null && contentLength !== parsed) {
+        return { error: "Conflicting Content-Length headers." };
+      }
+      contentLength = parsed;
+    }
   }
 
   return {
     method,
     rawTarget,
     headers,
+    connTokens,
     contentLength,
     isChunked,
-    keepAlive: !wantsClose,
+    keepAlive,
     expectsContinue,
   };
 }
 
-async function readVsockChunkedBody(sb, maxBodyBytes) {
+export async function readVsockChunkedBody(sb, maxBodyBytes = DEFAULT_BRIDGE_MAX_BODY_BYTES) {
   let chunks = new Uint8Array(0);
   while (true) {
     const lineBytes = await sb.readUntil(CRLF, 4096);
-    if (!lineBytes) throw Object.assign(new Error("Unexpected EOF"), { code: "UNEXPECTED_EOF" });
+    if (lineBytes === null) {
+      throw Object.assign(new Error("Unexpected EOF"), { code: "UNEXPECTED_EOF" });
+    }
     const sizeHex = latin1Dec(lineBytes).split(";")[0].trim();
     if (!/^[0-9a-fA-F]+$/.test(sizeHex)) {
       throw Object.assign(new Error("Malformed chunk size"), { code: "BAD_REQUEST" });
     }
     const size = parseInt(sizeHex, 16);
+    if (!Number.isSafeInteger(size) || size < 0) {
+      throw Object.assign(new Error("Invalid chunk size"), { code: "BAD_REQUEST" });
+    }
     if (size === 0) {
+      let trailerLines = 0;
+      let trailerBytes = 0;
       while (true) {
         const trailer = await sb.readUntil(CRLF, 4096);
-        if (!trailer || trailer.length === 0) break;
+        if (trailer === null) {
+          throw Object.assign(new Error("Unexpected EOF in chunked trailers"), {
+            code: "UNEXPECTED_EOF",
+          });
+        }
+        if (trailer.length === 0) break;
+        trailerLines += 1;
+        trailerBytes += trailer.byteLength + 2;
+        if (trailerLines > MAX_TRAILER_LINES || trailerBytes > MAX_TRAILER_BYTES) {
+          throw Object.assign(new Error("Chunked trailer headers exceed limit"), {
+            code: "BAD_REQUEST",
+          });
+        }
       }
       break;
     }
@@ -2576,7 +2500,10 @@ async function readVsockChunkedBody(sb, maxBodyBytes) {
       throw Object.assign(new Error("Request payload too large"), { code: "PAYLOAD_TOO_LARGE" });
     }
     const part = await sb.readExact(size);
-    await sb.readExact(2);
+    const term = await sb.readExact(2);
+    if (term[0] !== 13 || term[1] !== 10) {
+      throw Object.assign(new Error("Malformed chunk terminator"), { code: "BAD_REQUEST" });
+    }
     chunks = concatBytes(chunks, part);
   }
   return chunks;
@@ -2593,6 +2520,7 @@ export function startLlmVsockBridge(
   {
     port = LLM_BRIDGE_PORT,
     maxBodyBytes = DEFAULT_BRIDGE_MAX_BODY_BYTES,
+    isBlocked = null,
     fetchImpl,
     selfOrigin,
   } = {}
@@ -2603,6 +2531,7 @@ export function startLlmVsockBridge(
 
   const handleRequest = createLlmBridgeHandler({
     getConfig,
+    isBlocked,
     maxBodyBytes,
     selfOrigin:
       selfOrigin !== undefined
@@ -2650,7 +2579,7 @@ export function startLlmVsockBridge(
       while (!closed && !connClosed) {
         let rawHead;
         try {
-          rawHead = await sb.readUntil(CRLF2, MAX_VSOCK_HEADER_BYTES);
+          rawHead = await sb.readUntil(CRLF2, MAX_VSOCK_HEADER_BYTES, { eofErrorOnPartial: true });
         } catch (err) {
           if (err?.code === "HEADER_TOO_LARGE") {
             await writeResponse(
@@ -2770,13 +2699,18 @@ export function startLlmVsockBridge(
 }
 
 // ============================================================================
-// Host Browser Storage Helpers (Keys NEVER Written to OPFS or .livemd)
+// Non-Secret Host Settings Persistence (API Keys are Strictly RAM-Only)
 // ============================================================================
 
 function getBrowserStorage(kind) {
-  if (typeof window === "undefined") return null;
+  const host = typeof window !== "undefined" ? window : globalThis;
+  if (!host) return null;
   try {
-    return kind === "local" ? window.localStorage : window.sessionStorage;
+    const store = kind === "local" ? host.localStorage : host.sessionStorage;
+    if (!store || typeof store.getItem !== "function" || typeof store.removeItem !== "function") {
+      return null;
+    }
+    return store;
   } catch {
     return null;
   }
@@ -2806,19 +2740,25 @@ function safeStorageRemove(storage, key) {
   }
 }
 
-function loadPersistedSettings() {
+function purgeLegacyStoredKeys() {
+  safeStorageRemove(getBrowserStorage("session"), KEYS_STORAGE_KEY);
+  safeStorageRemove(getBrowserStorage("local"), KEYS_STORAGE_KEY);
+}
+
+function loadPersistedSettings(allowStorage = true) {
   const defaults = {
     provider: "openai",
     apiFormat: DEFAULT_PROVIDERS.openai.apiFormat,
     baseUrl: DEFAULT_PROVIDERS.openai.baseUrl,
     model: DEFAULT_PROVIDERS.openai.defaultModel,
     reasoningEffort: "default",
-    storageMode: "session",
+    storageMode: "memory",
     readOnlyMode: false,
     allowShell: false,
     confirmShell: true,
     bridgeEnabled: false,
   };
+  if (!allowStorage) return defaults;
   const ls = getBrowserStorage("local");
   if (!ls) return defaults;
   const raw = safeStorageGet(ls, SETTINGS_STORAGE_KEY);
@@ -2829,10 +2769,11 @@ function loadPersistedSettings() {
     const provider = Object.hasOwn(DEFAULT_PROVIDERS, parsed.provider) ? parsed.provider : "openai";
     const preset = DEFAULT_PROVIDERS[provider];
     const apiFormat = Object.hasOwn(API_FORMATS, parsed.apiFormat) ? parsed.apiFormat : preset.apiFormat;
-    const baseUrl =
-      provider === "custom" && typeof parsed.baseUrl === "string"
-        ? parsed.baseUrl.trim()
-        : preset.baseUrl;
+    let baseUrl = preset.baseUrl;
+    if (provider === "custom" && typeof parsed.baseUrl === "string" && parsed.baseUrl.trim()) {
+      const check = validateEndpointUrl(parsed.baseUrl.trim());
+      baseUrl = check.ok ? check.url : "";
+    }
     const model =
       typeof parsed.model === "string" && parsed.model.trim()
         ? parsed.model.trim().slice(0, 128)
@@ -2843,7 +2784,7 @@ function loadPersistedSettings() {
       baseUrl,
       model,
       reasoningEffort: typeof parsed.reasoningEffort === "string" ? parsed.reasoningEffort : "default",
-      storageMode: parsed.storageMode === "local" ? "local" : "session",
+      storageMode: "memory",
       readOnlyMode: Boolean(parsed.readOnlyMode),
       allowShell: Boolean(parsed.allowShell),
       confirmShell: parsed.confirmShell !== false,
@@ -2854,72 +2795,32 @@ function loadPersistedSettings() {
   }
 }
 
-function savePersistedSettings(cfg) {
+function savePersistedSettings(cfg, allowStorage = true) {
+  if (!allowStorage) return;
   const ls = getBrowserStorage("local");
   if (!ls) return;
+  let safeBaseUrl = DEFAULT_PROVIDERS[cfg.provider]?.baseUrl || "";
+  if (cfg.provider === "custom") {
+    const trimmed = typeof cfg.baseUrl === "string" ? cfg.baseUrl.trim() : "";
+    if (trimmed) {
+      const check = validateEndpointUrl(trimmed);
+      safeBaseUrl = check.ok ? check.url : "";
+    } else {
+      safeBaseUrl = "";
+    }
+  }
   const safe = {
     provider: cfg.provider,
     apiFormat: cfg.apiFormat,
-    baseUrl: cfg.provider === "custom" ? cfg.baseUrl : DEFAULT_PROVIDERS[cfg.provider]?.baseUrl || "",
+    baseUrl: safeBaseUrl,
     model: cfg.model,
     reasoningEffort: cfg.reasoningEffort || "default",
-    storageMode: cfg.storageMode === "local" ? "local" : "session",
     readOnlyMode: Boolean(cfg.readOnlyMode),
     allowShell: Boolean(cfg.allowShell),
     confirmShell: cfg.confirmShell !== false,
     bridgeEnabled: Boolean(cfg.bridgeEnabled),
   };
   safeStorageSet(ls, SETTINGS_STORAGE_KEY, JSON.stringify(safe));
-}
-
-function loadStoredKeys(storageMode) {
-  const keys = new Map();
-  const readInto = (storage) => {
-    const raw = safeStorageGet(storage, KEYS_STORAGE_KEY);
-    if (!raw) return;
-    try {
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === "object") {
-        for (const [k, v] of Object.entries(parsed)) {
-          if (Object.hasOwn(DEFAULT_PROVIDERS, k) && typeof v === "string" && v.trim()) {
-            keys.set(k, v.trim());
-          }
-        }
-      }
-    } catch {
-      // Ignore corrupt key entry
-    }
-  };
-  const ls = getBrowserStorage("local");
-  const ss = getBrowserStorage("session");
-  if (storageMode === "local" && ls) {
-    readInto(ls);
-  }
-  if (ss) {
-    readInto(ss);
-  }
-  return keys;
-}
-
-function persistStoredKeys(keysMap, storageMode) {
-  const payload = {};
-  for (const [k, v] of keysMap.entries()) {
-    if (v) payload[k] = v;
-  }
-  const serialized = JSON.stringify(payload);
-  const ss = getBrowserStorage("session");
-  const ls = getBrowserStorage("local");
-  if (ss) {
-    if (Object.keys(payload).length > 0) safeStorageSet(ss, KEYS_STORAGE_KEY, serialized);
-    else safeStorageRemove(ss, KEYS_STORAGE_KEY);
-  }
-  if (ls) {
-    if (storageMode === "local" && Object.keys(payload).length > 0) {
-      safeStorageSet(ls, KEYS_STORAGE_KEY, serialized);
-    } else {
-      safeStorageRemove(ls, KEYS_STORAGE_KEY);
-    }
-  }
 }
 
 // ============================================================================
@@ -3098,18 +2999,42 @@ export function createAiAssistant({
   getTheme = null,
   getVm = null,
   showToast = null,
+  trustStore = null,
+  isSharingActive = null,
 } = {}) {
-  const config = loadPersistedSettings();
-  const apiKeys = loadStoredKeys(config.storageMode);
+  // Actively remove any legacy persisted API keys from web storage
+  purgeLegacyStoredKeys();
+
+  const canPersistSettings = () => !trustStore || !trustStore.isSandboxOrigin;
+  const canUseKeys = () => !trustStore || Boolean(trustStore.canUseApiKeys());
+  const sharingActive = () => typeof isSharingActive === "function" && Boolean(isSharingActive());
+
+  const config = loadPersistedSettings(canPersistSettings());
+  // Strictly RAM-only API keys stored in a private closure Map
+  const apiKeys = new Map();
   let history = [];
   let activeAbortController = null;
   let activeBridge = null;
   let activeBridgeVm = null;
   let destroyed = false;
+  let unsubTrust = null;
 
   const notify = (msg) => {
     if (typeof showToast === "function") showToast(msg);
   };
+
+  function getBridgeBlockedReason() {
+    if (!canUseKeys()) {
+      return (
+        trustStore?.getApiKeysLockedErrorMessage?.() ||
+        "AI Bridge is locked in isolated sandbox mode."
+      );
+    }
+    if (sharingActive()) {
+      return "AI Bridge is automatically disabled while P2P live sharing is active.";
+    }
+    return "";
+  }
 
   function getBridgeProviderConfig(providerId = null) {
     const pid =
@@ -3117,41 +3042,59 @@ export function createAiAssistant({
         ? providerId
         : config.provider;
     const preset = DEFAULT_PROVIDERS[pid] || DEFAULT_PROVIDERS.openai;
+    const blockedReason = getBridgeBlockedReason();
+    if (blockedReason) {
+      return {
+        bridgeEnabled: false,
+        blockedReason,
+        provider: pid,
+        apiFormat: pid === config.provider ? config.apiFormat : preset.apiFormat,
+        baseUrl: "",
+        apiKey: "",
+      };
+    }
     return {
       bridgeEnabled: Boolean(config.bridgeEnabled),
       provider: pid,
       apiFormat: pid === config.provider ? config.apiFormat : preset.apiFormat,
-      baseUrl: pid === config.provider ? config.baseUrl : preset.baseUrl,
+      baseUrl: pid === "custom" ? config.baseUrl : preset.baseUrl,
       apiKey: apiKeys.get(pid) || "",
     };
   }
 
-  function syncVmBridge() {
-    if (destroyed) return null;
-    const vm = typeof getVm === "function" ? getVm() : null;
-    if (!config.bridgeEnabled || !vm?.vsock?.listen) {
-      if (activeBridge) {
-        activeBridge.close();
-        activeBridge = null;
-        activeBridgeVm = null;
-      }
-      return null;
-    }
-    if (activeBridge && activeBridgeVm === vm) {
-      return activeBridge;
-    }
+  function closeActiveBridge() {
     if (activeBridge) {
       activeBridge.close();
       activeBridge = null;
       activeBridgeVm = null;
     }
+  }
+
+  function syncVmBridge() {
+    if (destroyed) return null;
+    const vm = typeof getVm === "function" ? getVm() : null;
+    const blockedReason = getBridgeBlockedReason();
+    if (blockedReason || !config.bridgeEnabled || !vm?.vsock?.listen) {
+      closeActiveBridge();
+      syncSecurityUi();
+      return null;
+    }
+    if (activeBridge && activeBridgeVm === vm) {
+      syncSecurityUi();
+      return activeBridge;
+    }
+    closeActiveBridge();
     try {
-      activeBridge = startLlmVsockBridge(vm, (pid) => getBridgeProviderConfig(pid));
+      activeBridge = startLlmVsockBridge(vm, (pid) => getBridgeProviderConfig(pid), {
+        isBlocked: () => getBridgeBlockedReason() || false,
+      });
       activeBridgeVm = vm;
+      syncSecurityUi();
       return activeBridge;
     } catch {
       activeBridge = null;
       activeBridgeVm = null;
+      syncSecurityUi();
       return null;
     }
   }
@@ -3162,6 +3105,92 @@ export function createAiAssistant({
   let sendBtn = null;
   let stopBtn = null;
   let bridgeHintEl = null;
+  let keyInputEl = null;
+  let keyStatusEl = null;
+  let clearKeyBtnEl = null;
+  let bridgeCbEl = null;
+  let lockNoticeEl = null;
+  let urlInputEl = null;
+
+  function syncKeyUi() {
+    const keysAllowed = canUseKeys();
+    const hasKey = keysAllowed && Boolean(apiKeys.get(config.provider));
+    if (keyStatusEl) {
+      if (!keysAllowed) {
+        keyStatusEl.textContent = "Locked in sandbox";
+      } else {
+        keyStatusEl.textContent = hasKey ? "Configured in memory" : "Not configured";
+      }
+    }
+    if (keyInputEl) {
+      keyInputEl.disabled = !keysAllowed;
+      keyInputEl.placeholder = !keysAllowed
+        ? "API keys disabled in isolated sandbox mode"
+        : hasKey
+          ? "Configured in memory (paste to replace)"
+          : "RAM-only, cleared on reload, never written to storage";
+    }
+    if (clearKeyBtnEl) {
+      clearKeyBtnEl.disabled = !keysAllowed || !hasKey;
+    }
+    if (urlInputEl) {
+      const isCustom = config.provider === "custom";
+      urlInputEl.readOnly = !isCustom;
+      urlInputEl.disabled = !isCustom;
+    }
+  }
+
+  function syncSecurityUi() {
+    syncKeyUi();
+    const keysAllowed = canUseKeys();
+    const sharingNow = sharingActive();
+    if (bridgeCbEl) {
+      bridgeCbEl.disabled = !keysAllowed || sharingNow;
+      if (!keysAllowed) bridgeCbEl.checked = false;
+    }
+    if (bridgeHintEl) {
+      if (!keysAllowed) {
+        bridgeHintEl.hidden = false;
+        bridgeHintEl.textContent =
+          trustStore?.getApiKeysLockedErrorMessage?.() ||
+          "AI Bridge is locked in isolated sandbox mode.";
+      } else if (sharingNow) {
+        bridgeHintEl.hidden = false;
+        bridgeHintEl.textContent =
+          "AI Bridge on http://127.0.0.1:4099/v1 is automatically disabled while P2P live sharing is active.";
+      } else {
+        bridgeHintEl.hidden = !config.bridgeEnabled;
+        bridgeHintEl.textContent =
+          "Cells in Elixir or Pythonx can call http://127.0.0.1:4099/v1 without reading your raw API key from disk or VM memory.";
+      }
+    }
+    if (lockNoticeEl) {
+      if (!keysAllowed) {
+        lockNoticeEl.hidden = false;
+        lockNoticeEl.textContent =
+          trustStore?.getApiKeysLockedErrorMessage?.() ||
+          "API keys are locked in isolated sandbox mode.";
+      } else {
+        lockNoticeEl.hidden = true;
+        lockNoticeEl.textContent = "";
+      }
+    }
+    if (sendBtn && !activeAbortController) {
+      sendBtn.disabled = !keysAllowed;
+    }
+  }
+
+  if (trustStore && typeof trustStore.subscribe === "function") {
+    unsubTrust = trustStore.subscribe(() => {
+      if (!canUseKeys()) {
+        apiKeys.clear();
+        if (keyInputEl) keyInputEl.value = "";
+        config.bridgeEnabled = false;
+        closeActiveBridge();
+      }
+      syncSecurityUi();
+    });
+  }
 
   function appendChatNode(className, text) {
     if (!chatEl || typeof document === "undefined") return null;
@@ -3211,7 +3240,7 @@ export function createAiAssistant({
   }
 
   function setBusy(busy, statusText = "") {
-    if (sendBtn) sendBtn.disabled = busy;
+    if (sendBtn) sendBtn.disabled = busy || !canUseKeys();
     if (stopBtn) stopBtn.disabled = !busy;
     if (statusEl) statusEl.textContent = statusText || (busy ? "Running..." : "Ready");
   }
@@ -3219,6 +3248,14 @@ export function createAiAssistant({
   async function sendPrompt(userPrompt, extraOptions = {}) {
     const text = String(userPrompt || "").trim();
     if (!text) return null;
+    if (!canUseKeys()) {
+      const lockedMsg =
+        trustStore?.getApiKeysLockedErrorMessage?.() ||
+        "API keys are locked in isolated sandbox mode.";
+      appendChatNode("error", lockedMsg);
+      notify(lockedMsg);
+      throw new Error(lockedMsg);
+    }
     if (activeAbortController) {
       activeAbortController.abort();
     }
@@ -3231,7 +3268,10 @@ export function createAiAssistant({
       const out = await runAgentTurn({
         provider: config.provider,
         apiFormat: config.apiFormat,
-        baseUrl: config.baseUrl,
+        baseUrl:
+          config.provider === "custom"
+            ? config.baseUrl
+            : DEFAULT_PROVIDERS[config.provider]?.baseUrl || config.baseUrl,
         apiKey: apiKeys.get(config.provider) || "",
         model: config.model,
         reasoningEffort: config.reasoningEffort,
@@ -3304,13 +3344,16 @@ export function createAiAssistant({
 
   function clearHistory() {
     history = [];
-    if (chatEl) chatEl.innerHTML = "";
+    if (chatEl) chatEl.replaceChildren();
   }
 
   function getConfig() {
     return {
       ...config,
-      hasApiKey: Boolean(apiKeys.get(config.provider)),
+      storageMode: "memory",
+      apiKeysLocked: !canUseKeys(),
+      bridgeBlocked: Boolean(getBridgeBlockedReason()),
+      hasApiKey: canUseKeys() && Boolean(apiKeys.get(config.provider)),
     };
   }
 
@@ -3319,46 +3362,73 @@ export function createAiAssistant({
       config.provider = patch.provider;
       const preset = DEFAULT_PROVIDERS[patch.provider];
       if (!patch.apiFormat) config.apiFormat = preset.apiFormat;
-      if (patch.baseUrl === undefined) config.baseUrl = preset.baseUrl;
+      config.baseUrl = preset.baseUrl;
       if (!patch.model) config.model = preset.defaultModel;
     }
     if (patch.apiFormat && Object.hasOwn(API_FORMATS, patch.apiFormat)) {
       config.apiFormat = patch.apiFormat;
     }
-    if (typeof patch.baseUrl === "string") {
-      config.baseUrl = patch.baseUrl.trim();
+    // Pin built-in provider base URLs and validate custom endpoint base URLs
+    if (config.provider !== "custom") {
+      config.baseUrl = DEFAULT_PROVIDERS[config.provider]?.baseUrl || "";
+    } else if (typeof patch.baseUrl === "string") {
+      const trimmedUrl = patch.baseUrl.trim();
+      if (!trimmedUrl) {
+        config.baseUrl = "";
+      } else {
+        const check = validateEndpointUrl(trimmedUrl);
+        if (check.ok) {
+          config.baseUrl = check.url;
+        } else {
+          notify(check.error);
+        }
+      }
     }
     if (typeof patch.model === "string" && patch.model.trim()) {
-      config.model = patch.model.trim();
+      config.model = patch.model.trim().slice(0, 128);
     }
     if (typeof patch.reasoningEffort === "string") {
       config.reasoningEffort = patch.reasoningEffort;
     }
-    if (patch.storageMode === "local" || patch.storageMode === "session") {
-      config.storageMode = patch.storageMode;
-      persistStoredKeys(apiKeys, config.storageMode);
-    }
     if (typeof patch.apiKey === "string") {
-      const k = patch.apiKey.trim();
-      if (k) apiKeys.set(config.provider, k);
-      else apiKeys.delete(config.provider);
-      persistStoredKeys(apiKeys, config.storageMode);
+      if (!canUseKeys()) {
+        apiKeys.clear();
+        notify(
+          trustStore?.getApiKeysLockedErrorMessage?.() ||
+            "API keys are locked in isolated sandbox mode."
+        );
+      } else {
+        const k = patch.apiKey.trim();
+        if (k) apiKeys.set(config.provider, k);
+        else apiKeys.delete(config.provider);
+      }
     }
     if (typeof patch.readOnlyMode === "boolean") config.readOnlyMode = patch.readOnlyMode;
     if (typeof patch.allowShell === "boolean") config.allowShell = patch.allowShell;
     if (typeof patch.confirmShell === "boolean") config.confirmShell = patch.confirmShell;
     if (typeof patch.bridgeEnabled === "boolean") {
-      config.bridgeEnabled = patch.bridgeEnabled;
+      config.bridgeEnabled = canUseKeys() ? patch.bridgeEnabled : false;
       syncVmBridge();
     }
-    savePersistedSettings(config);
+    savePersistedSettings(config, canPersistSettings());
+    syncSecurityUi();
     return getConfig();
+  }
+
+  function makeFieldLabel(text) {
+    const field = document.createElement("label");
+    field.className = "lm-ai-field";
+    const span = document.createElement("span");
+    span.className = "lm-ai-label";
+    span.textContent = text;
+    field.appendChild(span);
+    return field;
   }
 
   function mountUi() {
     if (!containerEl || typeof document === "undefined") return;
     injectAssistantStyles();
-    containerEl.innerHTML = "";
+    containerEl.replaceChildren();
 
     const root = document.createElement("div");
     root.className = "lm-ai-root";
@@ -3370,13 +3440,11 @@ export function createAiAssistant({
     const settingsEl = document.createElement("div");
     settingsEl.className = "lm-ai-settings";
 
-    // Row 1: Provider + Wire Format
+    // Row 1 Provider and Wire Format
     const row1 = document.createElement("div");
     row1.className = "lm-ai-row";
 
-    const provField = document.createElement("label");
-    provField.className = "lm-ai-field";
-    provField.innerHTML = '<span class="lm-ai-label">Provider</span>';
+    const provField = makeFieldLabel("Provider");
     const provSel = document.createElement("select");
     provSel.className = "lm-ai-select";
     for (const p of Object.values(DEFAULT_PROVIDERS)) {
@@ -3388,9 +3456,7 @@ export function createAiAssistant({
     provSel.value = config.provider;
     provField.appendChild(provSel);
 
-    const fmtField = document.createElement("label");
-    fmtField.className = "lm-ai-field";
-    fmtField.innerHTML = '<span class="lm-ai-label">Wire Format</span>';
+    const fmtField = makeFieldLabel("Wire Format");
     const fmtSel = document.createElement("select");
     fmtSel.className = "lm-ai-select";
     for (const f of Object.values(API_FORMATS)) {
@@ -3403,13 +3469,11 @@ export function createAiAssistant({
     fmtField.appendChild(fmtSel);
     row1.append(provField, fmtField);
 
-    // Row 2: Model + Custom Base URL
+    // Row 2 Model and Custom Base URL
     const row2 = document.createElement("div");
     row2.className = "lm-ai-row";
 
-    const modelField = document.createElement("label");
-    modelField.className = "lm-ai-field";
-    modelField.innerHTML = '<span class="lm-ai-label">Model</span>';
+    const modelField = makeFieldLabel("Model");
     const modelInput = document.createElement("input");
     modelInput.type = "text";
     modelInput.className = "lm-ai-input";
@@ -3417,38 +3481,43 @@ export function createAiAssistant({
     modelInput.placeholder = "Model ID";
     modelField.appendChild(modelInput);
 
-    const urlField = document.createElement("label");
-    urlField.className = "lm-ai-field";
-    urlField.innerHTML = '<span class="lm-ai-label">Endpoint Base URL</span>';
+    const urlField = makeFieldLabel("Endpoint Base URL");
     const urlInput = document.createElement("input");
     urlInput.type = "url";
     urlInput.className = "lm-ai-input";
     urlInput.value = config.baseUrl;
     urlInput.placeholder = "https://api.openai.com/v1";
     urlField.appendChild(urlInput);
+    urlInputEl = urlInput;
     row2.append(modelField, urlField);
 
-    // Row 3: API Key + Clear Key
+    // Row 3 RAM-only API Key and Clear Key
     const row3 = document.createElement("div");
     row3.className = "lm-ai-row";
 
-    const keyField = document.createElement("label");
-    keyField.className = "lm-ai-field";
-    keyField.innerHTML = '<span class="lm-ai-label">API Key (Host Browser Only)</span>';
+    const keyField = makeFieldLabel("API Key (RAM Only)");
     const keyInput = document.createElement("input");
     keyInput.type = "password";
     keyInput.className = "lm-ai-input";
     keyInput.autocomplete = "off";
-    keyInput.placeholder = "Kept in browser storage, never written to OPFS";
-    keyInput.value = apiKeys.get(config.provider) || "";
+    keyInput.value = "";
     keyField.appendChild(keyInput);
+    keyInputEl = keyInput;
 
     const clearKeyBtn = document.createElement("button");
     clearKeyBtn.type = "button";
     clearKeyBtn.className = "lm-ai-btn";
     clearKeyBtn.textContent = "Clear Key";
     clearKeyBtn.style.alignSelf = "flex-end";
+    clearKeyBtnEl = clearKeyBtn;
     row3.append(keyField, clearKeyBtn);
+
+    keyStatusEl = document.createElement("div");
+    keyStatusEl.className = "lm-ai-hint";
+
+    lockNoticeEl = document.createElement("div");
+    lockNoticeEl.className = "lm-ai-msg error";
+    lockNoticeEl.hidden = true;
 
     // Toggles
     const checksEl = document.createElement("div");
@@ -3467,15 +3536,6 @@ export function createAiAssistant({
       return { lbl, cb };
     };
 
-    const persistKeyToggle = makeToggle(
-      "Remember API key in browser localStorage (off uses sessionStorage only)",
-      config.storageMode === "local",
-      (on) => {
-        setConfig({ storageMode: on ? "local" : "session" });
-        notify(on ? "API key storage set to browser localStorage." : "API key storage set to session only.");
-      }
-    );
-
     const readOnlyToggle = makeToggle(
       "Read-only workspace mode (disable file edits and shell)",
       config.readOnlyMode,
@@ -3490,19 +3550,22 @@ export function createAiAssistant({
 
     const bridgeToggle = makeToggle(
       "Allow Notebook Cells to Use AI Bridge (http://127.0.0.1:4099/v1)",
-      config.bridgeEnabled,
+      config.bridgeEnabled && canUseKeys(),
       (on) => {
-        setConfig({ bridgeEnabled: on });
-        if (bridgeHintEl) {
-          bridgeHintEl.hidden = !on;
+        if (on && getBridgeBlockedReason()) {
+          bridgeToggle.cb.checked = false;
+          notify(getBridgeBlockedReason());
+          return;
         }
+        setConfig({ bridgeEnabled: on });
         notify(
           on
-            ? "AI Bridge enabled on http://127.0.0.1:4099/v1 (keys stay in host browser)."
+            ? "AI Bridge enabled on http://127.0.0.1:4099/v1 (RAM-only keys stay in host browser)."
             : "AI Bridge disabled."
         );
       }
     );
+    bridgeCbEl = bridgeToggle.cb;
 
     bridgeHintEl = document.createElement("div");
     bridgeHintEl.className = "lm-ai-hint";
@@ -3513,10 +3576,9 @@ export function createAiAssistant({
     const trustNoticeEl = document.createElement("div");
     trustNoticeEl.className = "lm-ai-hint";
     trustNoticeEl.textContent =
-      "API keys are never written to /home/user OPFS or .livemd files. Because notebooks run in the same browser origin as host-stored AI keys, only evaluate untrusted notebooks in a clean session without saved API keys.";
+      "API keys stay in RAM only, are cleared on reload, and are never written to browser storage, /home/user OPFS, or .livemd files. Because notebooks run in the same browser origin as host-stored AI keys, only evaluate untrusted notebooks in isolated sandbox mode or a clean session without saved API keys.";
 
     checksEl.append(
-      persistKeyToggle.lbl,
       readOnlyToggle.lbl,
       shellToggle.lbl,
       bridgeToggle.lbl,
@@ -3536,20 +3598,37 @@ export function createAiAssistant({
       fmtSel.value = config.apiFormat;
       modelInput.value = config.model;
       urlInput.value = config.baseUrl;
-      keyInput.value = apiKeys.get(config.provider) || "";
+      keyInput.value = "";
+      syncKeyUi();
     });
 
     fmtSel.addEventListener("change", () => setConfig({ apiFormat: fmtSel.value }));
     modelInput.addEventListener("change", () => setConfig({ model: modelInput.value }));
-    urlInput.addEventListener("change", () => setConfig({ baseUrl: urlInput.value }));
-    keyInput.addEventListener("input", () => setConfig({ apiKey: keyInput.value }));
+    urlInput.addEventListener("change", () => {
+      setConfig({ baseUrl: urlInput.value });
+      urlInput.value = config.baseUrl;
+    });
+    keyInput.addEventListener("change", () => {
+      const val = keyInput.value.trim();
+      if (val) {
+        setConfig({ apiKey: val });
+      }
+    });
+    keyInput.addEventListener("blur", () => {
+      const val = keyInput.value.trim();
+      if (val) {
+        setConfig({ apiKey: val });
+      }
+      keyInput.value = "";
+      syncKeyUi();
+    });
     clearKeyBtn.addEventListener("click", () => {
       keyInput.value = "";
       setConfig({ apiKey: "" });
       notify("Cleared API key for current provider.");
     });
 
-    settingsEl.append(row1, row2, row3, checksEl);
+    settingsEl.append(row1, row2, row3, keyStatusEl, lockNoticeEl, checksEl);
 
     // Chat transcript
     chatEl = document.createElement("div");
@@ -3610,28 +3689,52 @@ export function createAiAssistant({
 
     root.append(settingsEl, chatEl, composeEl);
     containerEl.appendChild(root);
+    syncSecurityUi();
   }
 
   mountUi();
   syncVmBridge();
 
+  function clearAllKeys() {
+    apiKeys.clear();
+    if (keyInputEl) keyInputEl.value = "";
+    syncKeyUi();
+    syncVmBridge();
+  }
+
+  function getBridgeConfig(providerId = null) {
+    const cfg = getBridgeProviderConfig(providerId);
+    return {
+      enabled: Boolean(cfg.bridgeEnabled),
+      bridgeEnabled: Boolean(cfg.bridgeEnabled),
+      blockedReason: cfg.blockedReason || "",
+      provider: cfg.provider,
+      apiFormat: cfg.apiFormat,
+      baseUrl: cfg.baseUrl,
+      hasApiKey: Boolean(cfg.apiKey),
+    };
+  }
+
   return {
     sendPrompt,
     stop,
     clearHistory,
+    clearAllKeys,
     getConfig,
+    getBridgeConfig,
     setConfig,
     syncVmBridge,
     destroy() {
       destroyed = true;
       stop();
-      if (activeBridge) {
-        activeBridge.close();
-        activeBridge = null;
-        activeBridgeVm = null;
+      if (unsubTrust) {
+        try { unsubTrust(); } catch {}
+        unsubTrust = null;
       }
+      apiKeys.clear();
+      closeActiveBridge();
       if (containerEl) {
-        containerEl.innerHTML = "";
+        containerEl.replaceChildren();
       }
     },
   };

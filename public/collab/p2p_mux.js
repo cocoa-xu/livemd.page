@@ -1,9 +1,9 @@
 // ============================================================================
 // livemd.page P2P WebRTC DataChannel Multiplexer, Crypto & Compression
-// Binary mux frame format (6-byte header + payload, <= 16 KiB safe SCTP chunks):
-//   [type: u8][streamId: u32le][flags: u8][payload...]
-// Dedicated per-WebSocket DataChannel binary frame format:
-//   [fin(0x80)|opcode(0x0f): u8][payload...]
+// Binary mux frame format (10-byte header + payload, <= 16 KiB safe SCTP chunks)
+//   [type u8][streamId u32le][flags u8][payloadLen u32le][payload...]
+// Dedicated per-WebSocket DataChannel binary frame format
+//   [fin(0x80)|opcode(0x0f) u8][payload...]
 // ============================================================================
 
 export const FRAME_CTRL = 1;
@@ -16,9 +16,12 @@ export const FLAG_BIN = 2;
 export const FLAG_GZIP = 4;
 
 export const MAX_SCTP_MESSAGE_BYTES = 16 * 1024;
-export const FRAME_HEADER_BYTES = 6;
-const CHUNK_SIZE = MAX_SCTP_MESSAGE_BYTES - FRAME_HEADER_BYTES; // 16378 bytes -> <= 16 KiB frame
+export const FRAME_HEADER_BYTES = 10;
+export const MAX_FRAME_PAYLOAD_BYTES = MAX_SCTP_MESSAGE_BYTES - FRAME_HEADER_BYTES; // 16374 bytes
+const CHUNK_SIZE = MAX_FRAME_PAYLOAD_BYTES;
+export const PRE_AUTH_MAX_CTRL_BYTES = 16 * 1024;
 export const MAX_CTRL_BYTES = 512 * 1024;
+export const BYE_DRAIN_CAP_MS = 250;
 
 export const WS_DC_FLAG_FIN = 0x80;
 export const WS_DC_MAX_PAYLOAD_BYTES = MAX_SCTP_MESSAGE_BYTES - 1; // 16383 bytes
@@ -113,7 +116,7 @@ export function randomNonceHex(byteLen = 16) {
 }
 
 export function generateRoomCredentials() {
-  const idBytes = new Uint8Array(12); // 16 base64url chars
+  const idBytes = new Uint8Array(16); // 128-bit roomId (22 base64url chars)
   const keyBytes = new Uint8Array(32); // 256-bit secret (43 base64url chars)
   const hostTokenBytes = new Uint8Array(32); // 64 hex chars
   crypto.getRandomValues(idBytes);
@@ -160,19 +163,22 @@ export async function deriveKnockToken(roomKeyB64, roomId) {
 export function extractSdpFingerprints(sdp) {
   if (typeof sdp !== "string" || !sdp) return "";
   const lines = sdp.split(/\r\n|\r|\n/);
-  const fps = new Set();
+  let found = "";
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (!line) continue;
-    // Fail closed if ANY a=fingerprint: line is non-SHA-256 or malformed
+    // Fail closed if any a=fingerprint line is non-SHA-256, malformed, or conflicting
     if (/^[ \t]*a=fingerprint:/i.test(line)) {
       const m = SDP_FP_SHA256_LINE_RE.exec(line);
       if (!m) return "";
-      fps.add(m[1].toUpperCase());
+      const normalized = m[1].toUpperCase();
+      if (found && found !== normalized) {
+        return "";
+      }
+      found = normalized;
     }
   }
-  if (fps.size === 0) return "";
-  return Array.from(fps).sort().join(",");
+  return found;
 }
 
 function normalizeFingerprintList(fpInput) {
@@ -181,13 +187,14 @@ function normalizeFingerprintList(fpInput) {
     : typeof fpInput === "string"
       ? fpInput.split(",").map((x) => x.trim())
       : [];
-  const clean = new Set();
+  let found = "";
   for (const part of parts) {
     if (!part || !DTLS_FP_SHA256_RE.test(part)) return "";
-    clean.add(part.toUpperCase());
+    const normalized = part.toUpperCase();
+    if (found && found !== normalized) return "";
+    found = normalized;
   }
-  if (clean.size === 0) return "";
-  return Array.from(clean).sort().join(",");
+  return found;
 }
 
 export async function computeMutualAuthProof(
@@ -501,10 +508,17 @@ export function encodeFrame(type, streamId, flags, payload) {
     : payload != null
       ? toUint8Array(payload)
       : new Uint8Array(0);
+  if (body.byteLength > MAX_FRAME_PAYLOAD_BYTES) {
+    throw new RangeError(
+      `Frame payload ${body.byteLength} exceeds max ${MAX_FRAME_PAYLOAD_BYTES} bytes`
+    );
+  }
   const frame = new Uint8Array(FRAME_HEADER_BYTES + body.byteLength);
+  const dv = new DataView(frame.buffer);
   frame[0] = type & 0xff;
-  new DataView(frame.buffer).setUint32(1, streamId >>> 0, true);
+  dv.setUint32(1, streamId >>> 0, true);
   frame[5] = flags & 0xff;
+  dv.setUint32(6, body.byteLength >>> 0, true);
   if (body.byteLength) frame.set(body, FRAME_HEADER_BYTES);
   return frame;
 }
@@ -515,12 +529,65 @@ export function decodeFrame(data) {
     : ArrayBuffer.isView(data)
       ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
       : null;
-  if (!u8 || u8.byteLength < FRAME_HEADER_BYTES) return null;
+  if (!u8 || u8.byteLength < FRAME_HEADER_BYTES || u8.byteLength > MAX_SCTP_MESSAGE_BYTES) {
+    return null;
+  }
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
   const type = u8[0];
-  const streamId = new DataView(u8.buffer, u8.byteOffset, u8.byteLength).getUint32(1, true);
+  const streamId = dv.getUint32(1, true);
   const flags = u8[5];
+  const payloadLen = dv.getUint32(6, true);
+  if (payloadLen !== u8.byteLength - FRAME_HEADER_BYTES) {
+    return null;
+  }
   const payload = u8.subarray(FRAME_HEADER_BYTES);
   return { type, streamId, flags, payload };
+}
+
+export class ChunkReassembler {
+  constructor(maxBytes) {
+    this.maxBytes = maxBytes;
+    this.maxChunks = Math.ceil(maxBytes / 1024) + 64;
+    this.chunks = [];
+    this.totalBytes = 0;
+  }
+
+  push(payloadBytes, fin) {
+    const chunk = toUint8Array(payloadBytes);
+    if (!fin && chunk.byteLength === 0) {
+      this.reset();
+      const err = new RangeError("Empty non-FIN chunk disallowed");
+      err.code = "empty_chunk";
+      throw err;
+    }
+    if (this.totalBytes + chunk.byteLength > this.maxBytes) {
+      this.reset();
+      const err = new RangeError(`Chunked stream exceeded max size (${this.maxBytes} bytes)`);
+      err.code = "too_large";
+      throw err;
+    }
+    if (this.chunks.length >= this.maxChunks) {
+      this.reset();
+      const err = new RangeError(`Chunked stream exceeded max chunk count (${this.maxChunks})`);
+      err.code = "too_many_chunks";
+      throw err;
+    }
+    if (chunk.byteLength > 0) {
+      const copy = new Uint8Array(chunk.byteLength);
+      copy.set(chunk);
+      this.chunks.push(copy);
+      this.totalBytes += copy.byteLength;
+    }
+    if (!fin) return null;
+    const out = concatUint8Arrays(this.chunks, this.totalBytes);
+    this.reset();
+    return out;
+  }
+
+  reset() {
+    this.chunks = [];
+    this.totalBytes = 0;
+  }
 }
 
 // ----------------------------------------------------------------------------
@@ -682,13 +749,54 @@ export async function sendFramesWithBackpressure(dc, frames) {
   }
 }
 
+export async function waitDataChannelDrain(dc, maxWaitMs = BYE_DRAIN_CAP_MS) {
+  if (!dc || dc.readyState !== "open") return;
+  if (typeof dc.bufferedAmount !== "number" || dc.bufferedAmount <= 0) return;
+  await new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearInterval(poll);
+      dc.removeEventListener?.("bufferedamountlow", onLow);
+      dc.removeEventListener?.("close", finish);
+      dc.removeEventListener?.("error", finish);
+      resolve();
+    };
+    const onLow = () => {
+      if (typeof dc.bufferedAmount !== "number" || dc.bufferedAmount <= 0) {
+        finish();
+      }
+    };
+    try {
+      dc.bufferedAmountLowThreshold = 0;
+    } catch {}
+    dc.addEventListener?.("bufferedamountlow", onLow);
+    dc.addEventListener?.("close", finish);
+    dc.addEventListener?.("error", finish);
+    const poll = setInterval(() => {
+      if (
+        dc.readyState !== "open" ||
+        typeof dc.bufferedAmount !== "number" ||
+        dc.bufferedAmount <= 0
+      ) {
+        finish();
+      }
+    }, 10);
+    poll.unref?.();
+    const timer = setTimeout(finish, maxWaitMs);
+    timer.unref?.();
+  });
+}
+
 // ----------------------------------------------------------------------------
 // Control + HTTP/WS Multiplexer on the Main "livemd-p2p" DataChannel
 // ----------------------------------------------------------------------------
 
 export function createDataChannelMux(
   dc,
-  { onCtrl, onChunk, onClose, maxCtrlBytes = MAX_CTRL_BYTES } = {}
+  { onCtrl, onChunk, onClose, maxCtrlBytes = MAX_CTRL_BYTES, getMaxCtrlBytes = null } = {}
 ) {
   dc.binaryType = "arraybuffer";
   try {
@@ -746,6 +854,18 @@ export function createDataChannelMux(
     });
   }
 
+  function sendCtrlSync(obj) {
+    if (closed || dc.readyState !== "open") return false;
+    const raw = utf8Enc.encode(JSON.stringify(obj));
+    if (raw.byteLength > CHUNK_SIZE) return false;
+    try {
+      dc.send(encodeFrame(FRAME_CTRL, 0, FLAG_FIN, raw));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   function sendChunks(type, streamId, bytes, extraFlags = 0) {
     const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);
     return enqueue(async () => {
@@ -768,17 +888,28 @@ export function createDataChannelMux(
 
   let ctrlParts = [];
   let ctrlBytes = 0;
-  const maxCtrlChunks = Math.ceil(maxCtrlBytes / 1024) + 64;
 
   dc.onmessage = (ev) => {
     if (closed) return;
     const f = decodeFrame(ev.data);
-    if (!f) return;
+    if (!f) {
+      closeChannel();
+      onClose?.();
+      return;
+    }
     if (f.type === FRAME_CTRL) {
+      if (f.streamId !== 0) {
+        closeChannel();
+        onClose?.();
+        return;
+      }
+      const activeLimit =
+        typeof getMaxCtrlBytes === "function" ? getMaxCtrlBytes() : maxCtrlBytes;
+      const maxCtrlChunks = Math.ceil(activeLimit / 1024) + 64;
       const isFin = Boolean(f.flags & FLAG_FIN);
       if (
         (!isFin && f.payload.byteLength === 0) ||
-        ctrlBytes + f.payload.byteLength > maxCtrlBytes ||
+        ctrlBytes + f.payload.byteLength > activeLimit ||
         ctrlParts.length >= maxCtrlChunks
       ) {
         closeChannel();
@@ -795,10 +926,20 @@ export function createDataChannelMux(
         const merged = ctrlParts.length === 1 ? ctrlParts[0] : concatUint8Arrays(ctrlParts, ctrlBytes);
         ctrlParts = [];
         ctrlBytes = 0;
+        let obj;
         try {
-          const obj = JSON.parse(utf8Dec.decode(merged));
-          onCtrl?.(obj);
-        } catch {}
+          obj = JSON.parse(utf8Dec.decode(merged));
+        } catch {
+          closeChannel();
+          onClose?.();
+          return;
+        }
+        if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+          closeChannel();
+          onClose?.();
+          return;
+        }
+        onCtrl?.(obj);
       }
       return;
     }
@@ -823,7 +964,9 @@ export function createDataChannelMux(
 
   return {
     sendCtrl,
+    sendCtrlSync,
     sendChunks,
+    waitDrain: (maxWaitMs = BYE_DRAIN_CAP_MS) => waitDataChannelDrain(dc, maxWaitMs),
     close: closeChannel,
     isOpen: () => !closed && dc.readyState === "open",
   };

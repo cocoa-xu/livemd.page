@@ -1,14 +1,24 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
 import {
+  ChunkReassembler,
   FLAG_BIN,
   FLAG_FIN,
   FLAG_GZIP,
   FRAME_CTRL,
+  FRAME_HEADER_BYTES,
+  FRAME_HTTP_REQ,
   FRAME_HTTP_RES,
   FRAME_WS_DATA,
   MAX_CTRL_BYTES,
+  MAX_FRAME_PAYLOAD_BYTES,
+  MAX_SCTP_MESSAGE_BYTES,
+  PRE_AUTH_MAX_CTRL_BYTES,
   base64UrlToBytes,
   buildSignalUrl,
   computeMutualAuthProof,
@@ -27,6 +37,8 @@ import {
 } from "../public/collab/p2p_mux.js";
 
 import {
+  HTTP_STREAM_TIMEOUT_MS,
+  MAX_GUEST_HTTP_HEADERS,
   createP2pHost,
   evaluateShareAccess,
   isWsBinaryClientFrameAllowed,
@@ -37,7 +49,14 @@ import {
 import { createP2pGuest } from "../public/collab/p2p_guest.js";
 
 import { renderQrSvg, renderQrSvgString } from "../public/qr_svg.js";
-import { parseShareLocation, resolveSignalingBaseUrl } from "../public/share_viewer.js";
+import {
+  clearShareSecretStorage,
+  parseShareLocation,
+  resolveSignalingBaseUrl,
+  sanitizeGuestTitle,
+} from "../public/share_viewer.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const SAMPLE_FP_A =
   "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99";
@@ -66,20 +85,64 @@ const SAMPLE_SDP_B = [
 
 test("evaluateShareAccess allows valid app paths, static assets, redirects root, and denies /live/* and /socket/* over HTTP", () => {
   const scope = { shareMode: "app", appSlug: "demo", allowSource: false };
+  const scopeWithSession = { ...scope, allowedSessionIds: new Set(["abc123"]) };
 
-  assert.deepEqual(evaluateShareAccess("/apps/demo", scope), { action: "allow" });
-  assert.deepEqual(evaluateShareAccess("/apps/demo/", scope), { action: "allow" });
-  assert.deepEqual(evaluateShareAccess("/apps/demo/sessions/abc123", scope), { action: "allow" });
-  assert.deepEqual(evaluateShareAccess("/assets/app.js", scope), { action: "allow" });
-  assert.deepEqual(evaluateShareAccess("/images/logo.png", scope), { action: "allow" });
-  assert.deepEqual(evaluateShareAccess("/favicons/favicon.ico", scope), { action: "allow" });
-  assert.deepEqual(evaluateShareAccess("/iframe/v6.html", scope), { action: "allow" });
-  assert.deepEqual(evaluateShareAccess("/public/sessions/abc123/main.js", scope), { action: "allow" });
-  assert.deepEqual(evaluateShareAccess("/public/health", scope), { action: "allow" });
+  assert.deepEqual(evaluateShareAccess("/apps/demo", scope), {
+    action: "allow",
+    pathname: "/apps/demo",
+    normalizedPath: "/apps/demo",
+  });
+  assert.deepEqual(evaluateShareAccess("/apps/demo/", scope), {
+    action: "allow",
+    pathname: "/apps/demo/",
+    normalizedPath: "/apps/demo/",
+  });
+  assert.deepEqual(evaluateShareAccess("/apps/demo/sessions/abc123", scope), {
+    action: "allow",
+    pathname: "/apps/demo/sessions/abc123",
+    normalizedPath: "/apps/demo/sessions/abc123",
+  });
+  assert.deepEqual(evaluateShareAccess("/assets/app.js", scope), {
+    action: "allow",
+    pathname: "/assets/app.js",
+    normalizedPath: "/assets/app.js",
+  });
+  assert.deepEqual(evaluateShareAccess("/images/logo.png", scope), {
+    action: "allow",
+    pathname: "/images/logo.png",
+    normalizedPath: "/images/logo.png",
+  });
+  assert.deepEqual(evaluateShareAccess("/favicons/favicon.ico", scope), {
+    action: "allow",
+    pathname: "/favicons/favicon.ico",
+    normalizedPath: "/favicons/favicon.ico",
+  });
+  assert.deepEqual(evaluateShareAccess("/iframe/v6.html", scope), {
+    action: "allow",
+    pathname: "/iframe/v6.html",
+    normalizedPath: "/iframe/v6.html",
+  });
+  // Unlisted session ID under /public/sessions/<id>/* is denied in app/apps mode
+  assert.equal(evaluateShareAccess("/public/sessions/abc123/main.js", scope).action, "deny");
+  assert.equal(
+    evaluateShareAccess("/public/sessions/other999/main.js", scopeWithSession).action,
+    "deny"
+  );
+  // Explicitly tracked app session ID is allowed
+  assert.deepEqual(evaluateShareAccess("/public/sessions/abc123/main.js", scopeWithSession), {
+    action: "allow",
+    pathname: "/public/sessions/abc123/main.js",
+    normalizedPath: "/public/sessions/abc123/main.js",
+  });
+  assert.deepEqual(evaluateShareAccess("/public/health", scope), {
+    action: "allow",
+    pathname: "/public/health",
+    normalizedPath: "/public/health",
+  });
   assert.deepEqual(evaluateShareAccess("/", scope), { action: "redirect", location: "/apps/demo" });
   assert.deepEqual(evaluateShareAccess("/apps", scope), { action: "redirect", location: "/apps/demo" });
 
-  // BLOCKER-4: /live/longpoll, /socket/longpoll, and broad /live/ or /socket/ MUST be denied via HTTP
+  // BLOCKER-4 /live/longpoll, /socket/longpoll, and broad /live/ or /socket/ MUST be denied via HTTP
   for (const deniedLivePath of [
     "/live/longpoll",
     "/live/longpoll?vsn=2.0.0",
@@ -118,12 +181,20 @@ test("evaluateShareAccess allows valid app paths, static assets, redirects root,
   // Source allowed when explicitly enabled by host
   assert.deepEqual(
     evaluateShareAccess("/apps/demo/sessions/abc123/source", { ...scope, allowSource: true }),
-    { action: "allow" }
+    {
+      action: "allow",
+      pathname: "/apps/demo/sessions/abc123/source",
+      normalizedPath: "/apps/demo/sessions/abc123/source",
+    }
   );
 
   // Apps-all mode
   assert.deepEqual(evaluateShareAccess("/", { shareMode: "apps" }), { action: "redirect", location: "/apps" });
-  assert.deepEqual(evaluateShareAccess("/apps/other", { shareMode: "apps" }), { action: "allow" });
+  assert.deepEqual(evaluateShareAccess("/apps/other", { shareMode: "apps" }), {
+    action: "allow",
+    pathname: "/apps/other",
+    normalizedPath: "/apps/other",
+  });
 });
 
 test("evaluateShareAccess blocks encoded source, traversal, backslashes, null bytes, malformed & over-encoded paths", () => {
@@ -633,10 +704,11 @@ test("p2p_host blocks /live/longpoll over HTTP and rejects disallowed binary WS 
 // 3. p2p_mux.js Crypto, DTLS Binding, Framing & Compression
 // ============================================================================
 
-test("generateRoomCredentials produces 16-char roomId, 256-bit roomKeyB64, and 64-hex hostToken", () => {
+test("generateRoomCredentials produces 128-bit (22-char) roomId, 256-bit roomKeyB64, and 64-hex hostToken", () => {
   const creds = generateRoomCredentials();
-  assert.equal(creds.roomId.length, 16);
-  assert.match(creds.roomId, /^[A-Za-z0-9_-]{16}$/);
+  assert.equal(creds.roomId.length, 22);
+  assert.match(creds.roomId, /^[A-Za-z0-9_-]{22}$/);
+  assert.equal(base64UrlToBytes(creds.roomId).byteLength, 16);
   assert.equal(base64UrlToBytes(creds.roomKeyB64).byteLength, 32);
   assert.match(creds.hostToken, /^[0-9a-f]{64}$/);
 });
@@ -660,15 +732,21 @@ test("deriveKnockToken + sha256Hex is deterministic and bound to roomId and key"
   assert.notEqual(hash, k1);
 });
 
-test("extractSdpFingerprints normalizes, sorts, deduplicates, and fails closed on non-SHA-256", () => {
+test("extractSdpFingerprints deduplicates identical SHA-256 lines and fails closed on conflicting or non-SHA-256", () => {
   assert.equal(extractSdpFingerprints(SAMPLE_SDP_A), SAMPLE_FP_A);
 
-  const multiSdp = [
+  const repeatedIdenticalSdp = [
+    `a=fingerprint:sha-256 ${SAMPLE_FP_A.toLowerCase()}`,
+    `a=fingerprint:sha-256 ${SAMPLE_FP_A}`,
+  ].join("\r\n");
+  assert.equal(extractSdpFingerprints(repeatedIdenticalSdp), SAMPLE_FP_A);
+
+  const conflictingSdp = [
     `a=fingerprint:sha-256 ${SAMPLE_FP_A.toLowerCase()}`,
     `a=fingerprint:sha-256 ${SAMPLE_FP_B}`,
     `a=fingerprint:sha-256 ${SAMPLE_FP_A}`,
   ].join("\r\n");
-  assert.equal(extractSdpFingerprints(multiSdp), `${SAMPLE_FP_B},${SAMPLE_FP_A}`);
+  assert.equal(extractSdpFingerprints(conflictingSdp), "");
 
   const sha1Sdp = "a=fingerprint:sha-1 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD\r\n";
   assert.equal(extractSdpFingerprints(sha1Sdp), "");
@@ -1747,11 +1825,11 @@ test("p2p_guest enforces constant-time wsToken on SW livebook-ws-open and caps m
     assert.ok(wsOpenCtrl);
     const wsStreamId = wsOpenCtrl.id;
 
-    // Feed 9 x 1 MiB non-FIN FRAME_WS_DATA chunks -> crosses 8 MiB cap on 9th chunk -> close 1009
-    const oneMib = new Uint8Array(1024 * 1024);
-    for (let i = 0; i < 9; i++) {
+    // Feed 526 x 16000-byte non-FIN FRAME_WS_DATA chunks -> crosses 8 MiB cap -> close 1009
+    const chunk16k = new Uint8Array(16000);
+    for (let i = 0; i < 526; i++) {
       guestDc.onmessage({
-        data: encodeFrame(FRAME_WS_DATA, wsStreamId, FLAG_BIN, oneMib),
+        data: encodeFrame(FRAME_WS_DATA, wsStreamId, FLAG_BIN, chunk16k),
       });
     }
     await new Promise((r) => setTimeout(r, 15));
@@ -2382,4 +2460,823 @@ test("[M4][L2] p2p_guest sends gzip capability in auth-hello and leaves zero lea
     if (prevWin === undefined) delete globalThis.window;
     else globalThis.window = prevWin;
   }
+});
+
+// ============================================================================
+// 7. P2P Protocol, Host Isolation, Key Hygiene & Share Viewer Hardening
+// ============================================================================
+
+test("p2p_mux decodeFrame, ChunkReassembler, and createDataChannelMux enforce strict bounds and drop on malformed frames", () => {
+  // encodeFrame rejects payloads larger than MAX_FRAME_PAYLOAD_BYTES
+  assert.throws(
+    () => encodeFrame(FRAME_HTTP_RES, 1, FLAG_FIN, new Uint8Array(MAX_FRAME_PAYLOAD_BYTES + 1)),
+    RangeError
+  );
+
+  // decodeFrame validates header length, MAX_SCTP_MESSAGE_BYTES, and payloadLen consistency
+  const valid = encodeFrame(FRAME_HTTP_RES, 7, FLAG_FIN, new Uint8Array([1, 2, 3]));
+  assert.equal(valid.byteLength, FRAME_HEADER_BYTES + 3);
+  const decoded = decodeFrame(valid);
+  assert.equal(decoded.type, FRAME_HTTP_RES);
+  assert.equal(decoded.streamId, 7);
+  assert.equal(decoded.flags, FLAG_FIN);
+  assert.deepEqual(decoded.payload, new Uint8Array([1, 2, 3]));
+
+  assert.equal(decodeFrame(new Uint8Array(FRAME_HEADER_BYTES - 1)), null);
+  assert.equal(decodeFrame(new Uint8Array(MAX_SCTP_MESSAGE_BYTES + 1)), null);
+
+  // Corrupt payloadLen inside header must return null
+  const badLen = new Uint8Array(valid);
+  new DataView(badLen.buffer).setUint32(6, 99, true);
+  assert.equal(decodeFrame(badLen), null);
+
+  // ChunkReassembler enforces empty non-FIN rejection, maxChunks, and maxBytes
+  const rEmpty = new ChunkReassembler(4096);
+  assert.throws(() => rEmpty.push(new Uint8Array(0), false), (err) => err.code === "empty_chunk");
+
+  const rChunkCap = new ChunkReassembler(1024);
+  for (let i = 0; i < rChunkCap.maxChunks; i++) {
+    assert.equal(rChunkCap.push(new Uint8Array([1]), false), null);
+  }
+  assert.throws(() => rChunkCap.push(new Uint8Array([1]), true), (err) => err.code === "too_many_chunks");
+
+  const rByteCap = new ChunkReassembler(4);
+  assert.equal(rByteCap.push(new Uint8Array([1, 2, 3]), false), null);
+  assert.throws(() => rByteCap.push(new Uint8Array([4, 5]), true), (err) => err.code === "too_large");
+
+  // createDataChannelMux closes channel on malformed binary, bad JSON, and pre-auth ctrl cap
+  let closedCount = 0;
+  let closeCalled = 0;
+  const makeDc = () => ({
+    readyState: "open",
+    bufferedAmount: 0,
+    send() {},
+    close() {
+      this.readyState = "closed";
+      closeCalled++;
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  });
+
+  const dc1 = makeDc();
+  createDataChannelMux(dc1, {
+    getMaxCtrlBytes: () => PRE_AUTH_MAX_CTRL_BYTES,
+    onClose: () => {
+      closedCount++;
+    },
+  });
+  // Malformed short binary frame drops peer
+  dc1.onmessage({ data: new Uint8Array([1, 2]) });
+  assert.equal(dc1.readyState, "closed");
+  assert.equal(closedCount, 1);
+
+  const dc2 = makeDc();
+  createDataChannelMux(dc2, {
+    getMaxCtrlBytes: () => PRE_AUTH_MAX_CTRL_BYTES,
+    onClose: () => {
+      closedCount++;
+    },
+  });
+  // Malformed JSON control frame drops peer
+  dc2.onmessage({
+    data: encodeFrame(FRAME_CTRL, 0, FLAG_FIN, new TextEncoder().encode("{not-json")),
+  });
+  assert.equal(dc2.readyState, "closed");
+  assert.equal(closedCount, 2);
+
+  const dc3 = makeDc();
+  createDataChannelMux(dc3, {
+    getMaxCtrlBytes: () => PRE_AUTH_MAX_CTRL_BYTES,
+    onClose: () => {
+      closedCount++;
+    },
+  });
+  // Oversized pre-auth control frame (> 16 KiB) drops peer
+  const chunk10k = new Uint8Array(10 * 1024).fill(0x61);
+  dc3.onmessage({ data: encodeFrame(FRAME_CTRL, 0, 0, chunk10k) });
+  dc3.onmessage({ data: encodeFrame(FRAME_CTRL, 0, FLAG_FIN, chunk10k) });
+  assert.equal(dc3.readyState, "closed");
+  assert.equal(closedCount, 3);
+  assert.equal(closeCalled, 3);
+});
+
+test("p2p_host strips sensitive response/request headers, enforces header cap, blocks duplicate wsId and HTTP stream abuse, and aborts on disconnect", async () => {
+  const vmRequests = [];
+  let holdVmResolve = null;
+  let vmAborted = false;
+
+  const mockVm = {
+    async connect(port) {
+      let reqBuf = "";
+      let sent = false;
+      let closed = false;
+      let abortCleanup = null;
+      return {
+        port,
+        writable: {
+          getWriter() {
+            return {
+              async write(chunk) {
+                reqBuf += new TextDecoder().decode(chunk);
+              },
+              async close() {},
+              releaseLock() {},
+            };
+          },
+        },
+        readable: {
+          getReader() {
+            return {
+              async read() {
+                if (sent || closed) return { value: undefined, done: true };
+                const reqLine = reqBuf.split("\r\n")[0] || "";
+                const reqPath = reqLine.split(" ")[1] || "/";
+                const headerLines = reqBuf.split("\r\n\r\n")[0].split("\r\n").slice(1);
+                vmRequests.push({ port, reqPath, headerLines });
+
+                if (reqPath.startsWith("/apps/demo/slow")) {
+                  await new Promise((resolve) => {
+                    holdVmResolve = resolve;
+                    abortCleanup = () => {
+                      vmAborted = true;
+                      resolve();
+                    };
+                  });
+                  if (closed) throw new Error("socket closed");
+                }
+
+                sent = true;
+                let respBody = "ok";
+                let extraHeaders = "";
+                if (reqPath === "/apps/demo") {
+                  respBody = '<div data-session="/public/sessions/sess_ok_42/main.js"></div>';
+                } else if (reqPath === "/iframe/v6.html") {
+                  respBody = "iframe-port-" + port;
+                } else if (reqPath.startsWith("/apps/demo/headers")) {
+                  extraHeaders =
+                    "Set-Cookie: sid=secret123; HttpOnly\r\n" +
+                    "Connection: keep-alive\r\n" +
+                    "Keep-Alive: timeout=5\r\n" +
+                    "Upgrade: h2c\r\n" +
+                    "Proxy-Authenticate: Basic\r\n" +
+                    "TE: trailers\r\n" +
+                    "Trailer: X-Checksum\r\n" +
+                    "X-Safe-Header: allowed\r\n";
+                }
+                const resp =
+                  "HTTP/1.1 200 OK\r\n" +
+                  "Content-Type: text/html\r\n" +
+                  extraHeaders +
+                  `Content-Length: ${respBody.length}\r\n\r\n` +
+                  respBody;
+                return { value: new TextEncoder().encode(resp), done: false };
+              },
+              async cancel() {
+                closed = true;
+                abortCleanup?.();
+              },
+              releaseLock() {},
+            };
+          },
+        },
+        close() {
+          closed = true;
+          abortCleanup?.();
+        },
+      };
+    },
+  };
+
+  let signalWs = null;
+  let hostDc = null;
+  let hostPc = null;
+  const hostOutCtrl = [];
+
+  class MockWs {
+    constructor() {
+      signalWs = this;
+      this.readyState = 1;
+      setTimeout(() => this.onopen?.(), 0);
+    }
+    send(raw) {
+      const m = JSON.parse(raw);
+      if (m.type === "host-open") {
+        setTimeout(() => {
+          this.onmessage?.({
+            data: JSON.stringify({
+              type: "room-ready",
+              roomId: m.roomId,
+              iceServers: [{ urls: "stun:stun.cloudflare.com:3478" }],
+            }),
+          });
+        }, 0);
+      }
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  class MockPc {
+    constructor() {
+      hostPc = this;
+      this.connectionState = "connected";
+      this.localDescription = null;
+      this.remoteDescription = null;
+      this.closed = false;
+    }
+    createDataChannel() {
+      hostDc = {
+        readyState: "connecting",
+        bufferedAmount: 0,
+        send(frame) {
+          const f = decodeFrame(frame);
+          if (f && f.type === FRAME_CTRL) {
+            hostOutCtrl.push(JSON.parse(new TextDecoder().decode(f.payload)));
+          }
+        },
+        close() {
+          this.readyState = "closed";
+        },
+        addEventListener() {},
+        removeEventListener() {},
+      };
+      return hostDc;
+    }
+    async createOffer() {
+      return { type: "offer", sdp: SAMPLE_SDP_A };
+    }
+    async setLocalDescription(d) {
+      this.localDescription = d;
+    }
+    async setRemoteDescription(d) {
+      this.remoteDescription = d;
+    }
+    close() {
+      this.closed = true;
+    }
+  }
+
+  const host = createP2pHost({
+    vm: mockVm,
+    signalingBaseUrl: "wss://collab.livemd.page",
+    autoApprove: true,
+    shareMode: "app",
+    appSlug: "demo",
+    httpStreamTimeoutMs: 60,
+    WebSocketImpl: MockWs,
+    RTCPeerConnectionImpl: MockPc,
+  });
+
+  const started1 = await host.start();
+  const roomId1 = started1.roomId;
+  const extractKeyFromInvite = (urlStr) => {
+    const m = /#key=([A-Za-z0-9_-]+)/.exec(String(urlStr || ""));
+    return m ? m[1] : "";
+  };
+  const key1 = extractKeyFromInvite(started1.inviteUrl);
+  assert.ok(key1.length >= 40, "Expected room key in inviteUrl fragment");
+
+  // Join & authenticate peer
+  await signalWs.onmessage({
+    data: JSON.stringify({ type: "peer-joined", peerId: "p_hard", name: "Tester" }),
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  await signalWs.onmessage({
+    data: JSON.stringify({ type: "signal", from: "p_hard", payload: { type: "answer", sdp: SAMPLE_SDP_B } }),
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  hostDc.readyState = "open";
+  hostDc.onopen?.();
+  await new Promise((r) => setTimeout(r, 10));
+
+  const challenge = hostOutCtrl.find((m) => m.op === "auth-challenge");
+  assert.ok(challenge);
+  const guestNonce = randomNonceHex(32);
+  const guestProof = await computeMutualAuthProof(
+    key1,
+    roomId1,
+    "guest",
+    challenge.hostNonce,
+    guestNonce,
+    SAMPLE_FP_A,
+    SAMPLE_FP_B
+  );
+  hostDc.onmessage({
+    data: encodeFrame(
+      FRAME_CTRL,
+      0,
+      FLAG_FIN,
+      new TextEncoder().encode(JSON.stringify({ op: "auth-hello", guestNonce, guestProof }))
+    ),
+  });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(hostOutCtrl.some((m) => m.op === "approved"));
+
+  // Stray post-auth signaling answer MUST be ignored without tearing down live peer
+  await signalWs.onmessage({
+    data: JSON.stringify({ type: "signal", from: "p_hard", payload: { type: "answer", sdp: SAMPLE_SDP_B } }),
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(hostPc.closed, false);
+
+  const sendCtrl = (obj) => {
+    hostDc.onmessage({
+      data: encodeFrame(FRAME_CTRL, 0, FLAG_FIN, new TextEncoder().encode(JSON.stringify(obj))),
+    });
+  };
+
+  // 1. Response strips Set-Cookie and hop-by-hop headers, request strips expanded headers
+  sendCtrl({
+    op: "http-req",
+    id: 1,
+    method: "GET",
+    path: "/apps/demo/headers",
+    headers: [
+      ["Upgrade", "websocket"],
+      ["Expect", "100-continue"],
+      ["TE", "trailers"],
+      ["Trailer", "X-Bad"],
+      ["Proxy-Authorization", "Basic abc"],
+      ["Proxy-Connection", "keep-alive"],
+      ["Accept", "text/html"],
+    ],
+    hasBody: false,
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  const res1 = hostOutCtrl.find((m) => m.op === "http-res" && m.id === 1);
+  assert.ok(res1);
+  assert.equal(res1.status, 200);
+  const res1HeaderNames = res1.headers.map(([k]) => k.toLowerCase());
+  for (const forbidden of [
+    "set-cookie",
+    "connection",
+    "transfer-encoding",
+    "keep-alive",
+    "upgrade",
+    "proxy-authenticate",
+    "te",
+    "trailer",
+  ]) {
+    assert.equal(res1HeaderNames.includes(forbidden), false, `Response must strip ${forbidden}`);
+  }
+  assert.equal(res1HeaderNames.includes("x-safe-header"), true);
+
+  const req1Lines = vmRequests.at(-1).headerLines.join("\n").toLowerCase();
+  for (const stripped of ["upgrade:", "expect:", "te:", "trailer:", "proxy-authorization:", "proxy-connection:"]) {
+    assert.equal(req1Lines.includes(stripped), false, `Request must strip ${stripped}`);
+  }
+
+  // 2. Too many guest request headers (> 128) -> 431
+  const tooManyHeaders = Array.from({ length: MAX_GUEST_HTTP_HEADERS + 1 }, (_, i) => [
+    `X-H-${i}`,
+    "1",
+  ]);
+  sendCtrl({
+    op: "http-req",
+    id: 2,
+    method: "GET",
+    path: "/apps/demo",
+    headers: tooManyHeaders,
+    hasBody: false,
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(hostOutCtrl.find((m) => m.op === "http-res" && m.id === 2)?.status, 431);
+
+  // 3. Port routing uses normalized pathname (/%69frame/v6.html -> port 8081 & forwarded /iframe/v6.html)
+  sendCtrl({
+    op: "http-req",
+    id: 3,
+    method: "GET",
+    path: "/%69frame/v6.html",
+    headers: [],
+    hasBody: false,
+  });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(vmRequests.at(-1).port, 8081);
+  assert.equal(vmRequests.at(-1).reqPath, "/iframe/v6.html");
+
+  // 4. App-only /public/sessions/<id>/* denied before learning, allowed after /apps/demo reveals sess_ok_42
+  sendCtrl({ op: "http-req", id: 4, method: "GET", path: "/public/sessions/sess_ok_42/main.js", headers: [], hasBody: false });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(hostOutCtrl.find((m) => m.op === "http-res" && m.id === 4)?.status, 403);
+
+  sendCtrl({ op: "http-req", id: 5, method: "GET", path: "/apps/demo", headers: [], hasBody: false });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(hostOutCtrl.find((m) => m.op === "http-res" && m.id === 5)?.status, 200);
+
+  sendCtrl({ op: "http-req", id: 6, method: "GET", path: "/public/sessions/sess_ok_42/main.js", headers: [], hasBody: false });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(hostOutCtrl.find((m) => m.op === "http-res" && m.id === 6)?.status, 200);
+
+  sendCtrl({ op: "http-req", id: 7, method: "GET", path: "/public/sessions/other_secret/main.js", headers: [], hasBody: false });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(hostOutCtrl.find((m) => m.op === "http-res" && m.id === 7)?.status, 403);
+
+  // 5. Full mode ALSO blocks traversal / %2f / backslash via normalizeSharePathname
+  assert.equal(evaluateShareAccess("/sessions/../settings", { shareMode: "full" }).action, "deny");
+  assert.equal(evaluateShareAccess("/sessions/%2e%2e/settings", { shareMode: "full" }).action, "deny");
+  assert.equal(evaluateShareAccess("/sessions/a%2fb", { shareMode: "full" }).action, "deny");
+  assert.equal(evaluateShareAccess("/sessions/a\\b", { shareMode: "full" }).action, "deny");
+  assert.equal(evaluateShareAccess("/sessions/ok", { shareMode: "full" }).action, "allow");
+
+  // 6. Duplicate HTTP request ID & empty non-FIN upload chunk & HTTP_STREAM_TIMEOUT_MS
+  sendCtrl({ op: "http-req", id: 10, method: "POST", path: "/apps/demo", headers: [], hasBody: true });
+  sendCtrl({ op: "http-req", id: 10, method: "POST", path: "/apps/demo", headers: [], hasBody: true });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(hostOutCtrl.find((m) => m.op === "http-res" && m.id === 10)?.status, 400);
+
+  // Empty non-FIN chunk rejected with 400
+  sendCtrl({ op: "http-req", id: 11, method: "POST", path: "/apps/demo", headers: [], hasBody: true });
+  hostDc.onmessage({ data: encodeFrame(FRAME_HTTP_REQ, 11, 0, new Uint8Array(0)) });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(hostOutCtrl.find((m) => m.op === "http-res" && m.id === 11)?.status, 400);
+
+  // Upload stream timeout (60ms override) -> 408
+  assert.equal(HTTP_STREAM_TIMEOUT_MS, 20000);
+  sendCtrl({ op: "http-req", id: 12, method: "POST", path: "/apps/demo", headers: [], hasBody: true });
+  await new Promise((r) => setTimeout(r, 90));
+  assert.equal(hostOutCtrl.find((m) => m.op === "http-res" && m.id === 12)?.status, 408);
+
+  // 7. Duplicate wsId in handleGuestWsOpen rejected with 1008 without bypassing MAX_PEER_WS
+  const wsOpensBefore = vmRequests.length;
+  sendCtrl({ op: "ws-open", id: 99, path: "/live/websocket?vsn=2.0.0", protocols: [] });
+  sendCtrl({ op: "ws-open", id: 99, path: "/live/websocket?vsn=2.0.0", protocols: [] });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(hostOutCtrl.some((m) => m.op === "ws-close" && m.id === 99 && m.code === 1008));
+  assert.equal(vmRequests.length, wsOpensBefore + 1, "Duplicate wsId must not open a second VM socket");
+
+  // 8. In-flight VM HTTP request aborted immediately when stop() tears down peer, sends bye, and wipes keys
+  sendCtrl({ op: "http-req", id: 15, method: "GET", path: "/apps/demo/slow", headers: [], hasBody: false });
+  await new Promise((r) => setTimeout(r, 20));
+  host.stop();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(vmAborted, true, "Peer teardown must abort in-flight VM HTTP request");
+  assert.ok(
+    hostOutCtrl.some((m) => m.op === "bye" && m.reason === "host-stopped"),
+    "stop() must send in-band bye control frame"
+  );
+  holdVmResolve?.();
+
+  // Credentials wiped on stop() -> next start() generates brand-new roomId and roomKeyB64
+  const stateAfterStop = host.getState();
+  assert.equal(stateAfterStop.roomId, "");
+  assert.equal(stateAfterStop.inviteUrl, "");
+
+  const started2 = await host.start();
+  assert.notEqual(started2.roomId, roomId1);
+  assert.notEqual(extractKeyFromInvite(started2.inviteUrl), key1);
+  host.stop();
+});
+
+test("p2p_host drops unauthenticated peer immediately on pre-auth non-auth control frames", async () => {
+  let signalWs = null;
+  let hostDc = null;
+  let hostPc = null;
+
+  class MockWs {
+    constructor() {
+      signalWs = this;
+      this.readyState = 1;
+      setTimeout(() => this.onopen?.(), 0);
+    }
+    send(raw) {
+      const m = JSON.parse(raw);
+      if (m.type === "host-open") {
+        setTimeout(() => {
+          this.onmessage?.({
+            data: JSON.stringify({
+              type: "room-ready",
+              roomId: m.roomId,
+              iceServers: [{ urls: "stun:stun.cloudflare.com:3478" }],
+            }),
+          });
+        }, 0);
+      }
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  class MockPc {
+    constructor() {
+      hostPc = this;
+      this.connectionState = "connected";
+      this.closed = false;
+    }
+    createDataChannel() {
+      hostDc = {
+        readyState: "open",
+        bufferedAmount: 0,
+        send() {},
+        close() {
+          this.readyState = "closed";
+        },
+        addEventListener() {},
+        removeEventListener() {},
+      };
+      return hostDc;
+    }
+    async createOffer() {
+      return { type: "offer", sdp: SAMPLE_SDP_A };
+    }
+    async setLocalDescription(d) {
+      this.localDescription = d;
+    }
+    async setRemoteDescription(d) {
+      this.remoteDescription = d;
+    }
+    close() {
+      this.closed = true;
+    }
+  }
+
+  const host = createP2pHost({
+    vm: null,
+    signalingBaseUrl: "wss://collab.livemd.page",
+    autoApprove: true,
+    WebSocketImpl: MockWs,
+    RTCPeerConnectionImpl: MockPc,
+  });
+  await host.start();
+  await signalWs.onmessage({
+    data: JSON.stringify({ type: "peer-joined", peerId: "p_pre", name: "Eve" }),
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  await signalWs.onmessage({
+    data: JSON.stringify({ type: "signal", from: "p_pre", payload: { type: "answer", sdp: SAMPLE_SDP_B } }),
+  });
+  hostDc.onopen?.();
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Send http-req before auth-hello -> must drop peer immediately
+  hostDc.onmessage({
+    data: encodeFrame(
+      FRAME_CTRL,
+      0,
+      FLAG_FIN,
+      new TextEncoder().encode(JSON.stringify({ op: "http-req", id: 1, method: "GET", path: "/" }))
+    ),
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(hostPc.closed, true);
+  assert.equal(hostDc.readyState, "closed");
+  host.stop();
+});
+
+test("p2p_guest clears sessionStorage key on auth rejection, handles in-band bye, and verifies event.source.parent === window fallback", async () => {
+  const { roomId, roomKeyB64 } = generateRoomCredentials();
+  const prevNav = globalThis.navigator;
+  const prevWin = globalThis.window;
+
+  let winMsgListener = null;
+  const mockWin = {
+    location: { origin: "https://live.livemd.page" },
+    addEventListener(type, fn) {
+      if (type === "message") winMsgListener = fn;
+    },
+    removeEventListener(type, fn) {
+      if (type === "message" && winMsgListener === fn) winMsgListener = null;
+    },
+  };
+
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      serviceWorker: {
+        controller: {
+          postMessage(msg, transfer) {
+            if (msg?.type === "livebook-p2p-register" && transfer?.[0]) {
+              setTimeout(() => transfer[0].postMessage({ ok: true }), 0);
+            }
+          },
+        },
+        ready: Promise.resolve({ active: { state: "activated" } }),
+        register: async () => ({ active: { state: "activated" } }),
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    },
+  });
+  globalThis.window = mockWin;
+
+  const storeMap = new Map([[`livemd_share_key_${roomId}`, roomKeyB64]]);
+  const mockStorage = {
+    getItem: (k) => storeMap.get(k) ?? null,
+    setItem: (k, v) => storeMap.set(k, String(v)),
+    removeItem: (k) => storeMap.delete(k),
+  };
+
+  let wsInst = null;
+  let pcInst = null;
+  class MockWs {
+    constructor() {
+      wsInst = this;
+      this.readyState = 1;
+      setTimeout(() => this.onopen?.(), 0);
+    }
+    send(raw) {
+      const m = JSON.parse(raw);
+      if (m.type === "viewer-join") {
+        setTimeout(() => {
+          this.onmessage?.({
+            data: JSON.stringify({
+              type: "joined",
+              roomId: m.roomId,
+              peerId: "p_guest_1",
+              iceServers: [{ urls: "stun:stun.cloudflare.com:3478" }],
+            }),
+          });
+        }, 0);
+      }
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+  class MockPc {
+    constructor() {
+      pcInst = this;
+      this.connectionState = "connected";
+    }
+    async setRemoteDescription(d) {
+      this.remoteDescription = d;
+    }
+    async createAnswer() {
+      return { type: "answer", sdp: SAMPLE_SDP_B };
+    }
+    async setLocalDescription(d) {
+      this.localDescription = d;
+    }
+    close() {}
+  }
+
+  try {
+    // 1. Forged auth-ok triggers authFailed and clears livemd_share_key_<roomId> from storage
+    const disconnects = [];
+    const g1 = createP2pGuest({
+      roomId,
+      roomKeyB64,
+      signalingBaseUrl: "wss://collab.livemd.page",
+      storage: mockStorage,
+      WebSocketImpl: MockWs,
+      RTCPeerConnectionImpl: MockPc,
+      onDisconnected: (reason, meta) => disconnects.push({ reason, meta }),
+    });
+    await g1.connect();
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Verify event.source.parent === window fallback rejects non-child popup window
+    const makePort = () => {
+      const msgs = [];
+      return {
+        msgs,
+        closed: false,
+        postMessage(m) {
+          msgs.push(m);
+        },
+        close() {
+          this.closed = true;
+        },
+      };
+    };
+
+    const foreignPort = makePort();
+    winMsgListener({
+      isTrusted: true,
+      origin: "https://live.livemd.page",
+      source: { parent: {} }, // Not mockWin
+      ports: [foreignPort],
+      data: { type: "livebook-ws-open", path: "/live/websocket", wsToken: g1.getWsToken() },
+    });
+    assert.ok(
+      foreignPort.msgs.some((m) => m.type === "close" && m.code === 1008 && /Unauthorized WebSocket source/.test(m.reason)),
+      "Non-child window must be rejected with 1008 when getIframeWindow is omitted"
+    );
+
+    const childPort = makePort();
+    winMsgListener({
+      isTrusted: true,
+      origin: "https://live.livemd.page",
+      source: { parent: mockWin },
+      ports: [childPort],
+      data: { type: "livebook-ws-open", path: "/live/websocket", wsToken: g1.getWsToken() },
+    });
+    // Passed source & token verification (reaches disconnected-mux check 1006, NOT 1008 Unauthorized source)
+    assert.equal(
+      childPort.msgs.some((m) => m.code === 1008 && /Unauthorized WebSocket source/.test(m.reason)),
+      false
+    );
+
+    await wsInst.onmessage({
+      data: JSON.stringify({ type: "signal", from: "host", payload: { type: "offer", sdp: SAMPLE_SDP_A } }),
+    });
+    const dc1 = {
+      label: "livemd-p2p",
+      readyState: "open",
+      bufferedAmount: 0,
+      send() {},
+      close() {
+        this.readyState = "closed";
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    pcInst.ondatachannel({ channel: dc1 });
+    dc1.onmessage({
+      data: encodeFrame(
+        FRAME_CTRL,
+        0,
+        FLAG_FIN,
+        new TextEncoder().encode(JSON.stringify({ op: "auth-challenge", hostNonce: randomNonceHex(32), roomId }))
+      ),
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    dc1.onmessage({
+      data: encodeFrame(
+        FRAME_CTRL,
+        0,
+        FLAG_FIN,
+        new TextEncoder().encode(JSON.stringify({ op: "approved", hostProof: "0".repeat(64) }))
+      ),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(storeMap.has(`livemd_share_key_${roomId}`), false);
+    assert.equal(disconnects.at(-1)?.meta?.authFailed, true);
+
+    // 2. In-band bye disconnects cleanly without authFailed
+    const disconnects2 = [];
+    const g2 = createP2pGuest({
+      roomId,
+      roomKeyB64,
+      signalingBaseUrl: "wss://collab.livemd.page",
+      storage: mockStorage,
+      WebSocketImpl: MockWs,
+      RTCPeerConnectionImpl: MockPc,
+      onDisconnected: (reason, meta) => disconnects2.push({ reason, meta }),
+    });
+    await g2.connect();
+    await new Promise((r) => setTimeout(r, 15));
+    await wsInst.onmessage({
+      data: JSON.stringify({ type: "signal", from: "host", payload: { type: "offer", sdp: SAMPLE_SDP_A } }),
+    });
+    const dc2 = {
+      label: "livemd-p2p",
+      readyState: "open",
+      bufferedAmount: 0,
+      send() {},
+      close() {
+        this.readyState = "closed";
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    pcInst.ondatachannel({ channel: dc2 });
+    dc2.onmessage({
+      data: encodeFrame(
+        FRAME_CTRL,
+        0,
+        FLAG_FIN,
+        new TextEncoder().encode(JSON.stringify({ op: "bye", reason: "host-stopped" }))
+      ),
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(disconnects2.length, 1);
+    assert.equal(disconnects2[0].meta?.authFailed, false);
+    assert.match(disconnects2[0].reason, /ended the live sharing session/i);
+  } finally {
+    if (prevNav === undefined) delete globalThis.navigator;
+    else Object.defineProperty(globalThis, "navigator", { configurable: true, value: prevNav });
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+  }
+});
+
+test("share_viewer sanitizes remote titles against BiDi/control spoofing, clears storage, avoids innerHTML, and share.html includes anti-phishing notice and /abuse link", () => {
+  // sanitizeGuestTitle strips C0/C1 control and Unicode BiDi override chars and caps length at 72
+  assert.equal(sanitizeGuestTitle("Alice\u202Egpj.exe\u202C\u2066\u200F\u061C\x00\x7f"), "Alicegpj.exe");
+  assert.equal(sanitizeGuestTitle("   \u202E  "), "");
+  assert.equal(sanitizeGuestTitle("A".repeat(120)).length, 72);
+
+  // clearShareSecretStorage removes livemd_share_key_<roomId>
+  const map = new Map([["livemd_share_key_room12345678", "secret_val"]]);
+  const storage = { removeItem: (k) => map.delete(k) };
+  clearShareSecretStorage("room12345678", storage);
+  assert.equal(map.size, 0);
+
+  // Static audit of share_viewer.js and share.html
+  const viewerSrc = fs.readFileSync(path.join(__dirname, "..", "public", "share_viewer.js"), "utf8");
+  assert.equal(viewerSrc.includes("innerHTML"), false, "share_viewer.js must not use innerHTML");
+  assert.equal(
+    viewerSrc.includes("initialFullShareUrl"),
+    false,
+    "share_viewer.js must not retain #key= in initialFullShareUrl"
+  );
+
+  const shareHtml = fs.readFileSync(path.join(__dirname, "..", "public", "share.html"), "utf8");
+  assert.ok(shareHtml.includes('href="/abuse"'), "share.html must link to /abuse");
+  assert.match(shareHtml, /Browser-hosted preview/i);
+  assert.match(shareHtml, /Avoid entering sensitive credentials/i);
 });

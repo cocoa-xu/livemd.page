@@ -10,11 +10,77 @@ import { ROOM_ID_RE, randomNonceHex } from "./collab/p2p_mux.js";
 const SECRET_STORAGE_PREFIX = "livemd_share_key_";
 const DISPLAY_NAME_KEY = "livemd_display_name";
 const THEME_KEY = "livemd_theme";
+const SVG_NS = "http://www.w3.org/2000/svg";
+const REDUNDANT_TITLE_PREFIX_RE = /^livemd\.page(?:\s*[|\u00b7:\-\u2013\u2014]\s*|\s+|$)/i;
 
-const SUN_SVG =
-  `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>`;
-const MOON_SVG =
-  `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
+export function sanitizeGuestTitle(rawTitle) {
+  if (typeof rawTitle !== "string" || !rawTitle) return "";
+  let clean = rawTitle
+    .slice(0, 2048)
+    .replace(/[\t\n\v\f\r]+/g, " ")
+    .replace(/[\u0000-\u001F\u007F-\u009F\u200E\u200F\u061C\u202A-\u202E\u2066-\u2069]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  while (REDUNDANT_TITLE_PREFIX_RE.test(clean)) {
+    clean = clean.replace(REDUNDANT_TITLE_PREFIX_RE, "").trim();
+  }
+  if (!clean) return "";
+  return Array.from(clean).slice(0, 72).join("").trim();
+}
+
+export function clearShareSecretStorage(roomId, storage = null) {
+  if (typeof roomId !== "string" || !roomId) return;
+  const store = storage || (typeof sessionStorage !== "undefined" ? sessionStorage : null);
+  if (!store || typeof store.removeItem !== "function") return;
+  try {
+    store.removeItem(`${SECRET_STORAGE_PREFIX}${roomId}`);
+  } catch {}
+}
+
+function createSvgElement(doc, tag, attrs = {}) {
+  const el = doc.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    el.setAttribute(k, String(v));
+  }
+  return el;
+}
+
+function createThemeIconSvg(isDark, doc = document) {
+  const svg = createSvgElement(doc, "svg", {
+    width: 14,
+    height: 14,
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    "stroke-width": 2,
+    "stroke-linecap": "round",
+    "stroke-linejoin": "round",
+    "aria-hidden": "true",
+  });
+  if (isDark) {
+    svg.appendChild(createSvgElement(doc, "circle", { cx: 12, cy: 12, r: 5 }));
+    const rays = [
+      [12, 1, 12, 3],
+      [12, 21, 12, 23],
+      [4.22, 4.22, 5.64, 5.64],
+      [18.36, 18.36, 19.78, 19.78],
+      [1, 12, 3, 12],
+      [21, 12, 23, 12],
+      [4.22, 19.78, 5.64, 18.36],
+      [18.36, 5.64, 19.78, 4.22],
+    ];
+    for (const [x1, y1, x2, y2] of rays) {
+      svg.appendChild(createSvgElement(doc, "line", { x1, y1, x2, y2 }));
+    }
+  } else {
+    svg.appendChild(
+      createSvgElement(doc, "path", {
+        d: "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z",
+      })
+    );
+  }
+  return svg;
+}
 
 function isLocalHost(host) {
   return (
@@ -172,11 +238,13 @@ function bootShareViewerPage() {
   const btnCancel = $("btn-cancel");
   const linkLivemd = $("link-livemd");
 
-  // Theme initialization & toggle (light and dark LiveMD palette)
+  // Theme initialization and toggle (light and dark LiveMD palette)
   function applyTheme(theme) {
     const clean = theme === "dark" ? "dark" : "light";
     document.documentElement.setAttribute("data-theme", clean);
-    if (btnTheme) btnTheme.innerHTML = clean === "dark" ? SUN_SVG : MOON_SVG;
+    if (btnTheme) {
+      btnTheme.replaceChildren(createThemeIconSvg(clean === "dark"));
+    }
     try { localStorage.setItem(THEME_KEY, clean); } catch {}
   }
 
@@ -259,8 +327,8 @@ function bootShareViewerPage() {
     panelActions.hidden = !showCopyLink && !showRetry && !showCancel && !showOpenLivemd;
   }
 
-  // Capture full invite URL including #key= BEFORE any history manipulation
-  const initialFullShareUrl = window.location.href;
+  // Capture only the key-free base share URL (never retain #key= in closure state)
+  const shareBaseUrl = `${window.location.origin}${window.location.pathname}${window.location.search}`;
   const parsed = parseShareLocation(window.location);
   const roomId = parsed.roomId;
   let secret = parsed.secret;
@@ -274,10 +342,8 @@ function bootShareViewerPage() {
   }
 
   function buildFullCopyUrl() {
-    if (initialFullShareUrl.includes("#key=") || initialFullShareUrl.includes("#k=") || !secret) {
-      return initialFullShareUrl;
-    }
-    return `${window.location.origin}${window.location.pathname}${window.location.search}#key=${encodeURIComponent(secret)}`;
+    if (!secret) return shareBaseUrl;
+    return `${shareBaseUrl}#key=${encodeURIComponent(secret)}`;
   }
 
   btnCopyLink?.addEventListener("click", async () => {
@@ -456,14 +522,17 @@ function bootShareViewerPage() {
         guestHomeRoute = route || "/";
         activeShareMode = shareMode || "full";
 
+        const safeHostName = sanitizeGuestTitle(hostName) || "Host";
+        const safeAppSlug = sanitizeGuestTitle(appSlug);
+
         const allowHome = activeShareMode !== "app";
         setSessionChromeVisible({ connected: true, connecting: false, allowHome });
-        if (activeShareMode === "app" && appSlug) {
-          setTopStatus("ready", `${appSlug} via P2P`);
-          document.title = `livemd.page | ${appSlug}`;
+        if (activeShareMode === "app" && safeAppSlug) {
+          setTopStatus("ready", `${safeAppSlug} via P2P`);
+          document.title = `livemd.page | ${safeAppSlug}`;
         } else {
-          setTopStatus("ready", `Connected to ${hostName || "Host"}`);
-          document.title = `livemd.page | ${hostName || "Live Share"}`;
+          setTopStatus("ready", `Connected to ${safeHostName}`);
+          document.title = `livemd.page | ${safeHostName}`;
         }
         mountLivebook(guestHomeRoute);
       },
@@ -480,7 +549,7 @@ function bootShareViewerPage() {
           metricRtt.hidden = false;
         }
       },
-      onDisconnected: (reason) => {
+      onDisconnected: (reason, meta = {}) => {
         if (activeGuest !== guest) return;
         activeGuest = null;
         activeP2pSid = "";
@@ -489,15 +558,32 @@ function bootShareViewerPage() {
         setSessionChromeVisible({ connected: false, connecting: false });
 
         const cleanReason = String(reason || "Disconnected from host.");
+        const isAuthFailure =
+          Boolean(meta?.authFailed) ||
+          /verification failed|invalid invite key|invalid share link proof|dtls fingerprint/i.test(
+            cleanReason
+          );
+        if (isAuthFailure) {
+          clearShareSecretStorage(roomId);
+          secret = "";
+        }
+
         const wasDeclined = /declined/i.test(cleanReason);
-        setTopStatus("error", wasDeclined ? "Declined" : "Disconnected");
+        setTopStatus(
+          "error",
+          isAuthFailure ? "Verification failed" : wasDeclined ? "Declined" : "Disconnected"
+        );
         showStatusPanel({
           variant: "error",
           busy: false,
           dotKind: "error",
-          title: wasDeclined ? "Join request declined" : "Session ended",
+          title: isAuthFailure
+            ? "Authentication rejected"
+            : wasDeclined
+              ? "Join request declined"
+              : "Session ended",
           detail: cleanReason,
-          showRetry: true,
+          showRetry: !isAuthFailure,
           showOpenLivemd: true,
         });
 

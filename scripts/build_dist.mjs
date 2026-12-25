@@ -24,6 +24,8 @@ export const ENV_CONFIGS = Object.freeze({
     collabUrl: "wss://collab.livemd.page",
     shareOrigin: "https://live.livemd.page",
     siteOrigin: "https://livemd.page",
+    sandboxOrigin: "https://sandbox.livemd.page",
+    primaryOrigin: "https://livemd.page",
     allowIndexing: true,
   }),
   staging: Object.freeze({
@@ -37,12 +39,15 @@ export const ENV_CONFIGS = Object.freeze({
     collabUrl: "wss://collab-staging.livemd.page",
     shareOrigin: "https://live-staging.livemd.page",
     siteOrigin: "https://staging.livemd.page",
+    sandboxOrigin: "https://sandbox-staging.livemd.page",
+    primaryOrigin: "https://staging.livemd.page",
     allowIndexing: false,
   }),
 });
 
 export const PROD_ROBOTS_TXT = "User-agent: *\nAllow: /\nDisallow: /livebook/\n";
 export const DISALLOW_ROBOTS_TXT = "User-agent: *\nDisallow: /\n";
+export const WHITELISTED_EXTERNAL_SPECIFIERS = new Set(["/unkernel/dist/web.mjs"]);
 
 const EXCLUDED_PUBLIC_TOP_LEVEL = new Set([
   "share.html",
@@ -77,6 +82,185 @@ export const LIVE_BUNDLE_REQUIRED_FILES = Object.freeze([
 export const LIVE_BUNDLE_OPTIONAL_FILES = Object.freeze([
   "og-image.png",
 ]);
+
+// Strip JS comments and template literal bodies (preserving newlines) so
+// embedded code or HTML strings never look like static import statements.
+function stripCommentsAndTemplates(source) {
+  let out = "";
+  const n = source.length;
+  let i = 0;
+  while (i < n) {
+    const ch = source[i];
+    const next = i + 1 < n ? source[i + 1] : "";
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < n && source[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < n && !(source[i] === "*" && source[i + 1] === "/")) {
+        if (source[i] === "\n") out += "\n";
+        i++;
+      }
+      i += 2;
+      out += " ";
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      out += ch;
+      i++;
+      while (i < n) {
+        const c = source[i];
+        out += c;
+        i++;
+        if (c === "\\" && i < n) {
+          out += source[i];
+          i++;
+          continue;
+        }
+        if (c === quote) break;
+      }
+      continue;
+    }
+    if (ch === "`") {
+      out += '""';
+      i++;
+      let exprDepth = 0;
+      while (i < n) {
+        const c = source[i];
+        if (c === "\\" && i + 1 < n) {
+          if (source[i + 1] === "\n") out += "\n";
+          i += 2;
+          continue;
+        }
+        if (exprDepth === 0 && c === "$" && source[i + 1] === "{") {
+          exprDepth = 1;
+          i += 2;
+          continue;
+        }
+        if (exprDepth > 0) {
+          if (c === "{") exprDepth++;
+          else if (c === "}") exprDepth--;
+          else if (c === "\n") out += "\n";
+          i++;
+          continue;
+        }
+        if (c === "`") {
+          i++;
+          break;
+        }
+        if (c === "\n") out += "\n";
+        i++;
+      }
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+const STATIC_IMPORT_RE =
+  /(?:^|[;\n])\s*import(?!\s*\()\s+(?:(?:type\s+)?[A-Za-z0-9_$,\s*{}]+\s+from\s+)?(["'])([^"'\n]+)\1/g;
+const STATIC_EXPORT_FROM_RE =
+  /(?:^|[;\n])\s*export\s+(?:\*(?:\s+as\s+[A-Za-z_$][\w$]*)?|\{[\s\S]*?\})\s+from\s+(["'])([^"'\n]+)\1/g;
+
+function toPosix(relPath) {
+  return String(relPath || "").split(path.sep).join("/");
+}
+
+export function parseStaticImports(source) {
+  const cleaned = stripCommentsAndTemplates(String(source || ""));
+  const specs = [];
+  const seen = new Set();
+  for (const re of [STATIC_IMPORT_RE, STATIC_EXPORT_FROM_RE]) {
+    re.lastIndex = 0;
+    let m;
+    while ((m = re.exec(cleaned)) !== null) {
+      const spec = m[2];
+      if (!seen.has(spec)) {
+        seen.add(spec);
+        specs.push(spec);
+      }
+    }
+  }
+  return specs;
+}
+
+function resolvePublicSpec(publicDir, fromRel, spec) {
+  if (spec.startsWith("/")) {
+    const targetRel = spec.replace(/^\/+/, "");
+    return { targetRel, absPath: path.join(publicDir, targetRel), isRootAbsolute: true };
+  }
+  if (spec.startsWith("./") || spec.startsWith("../")) {
+    const absPath = path.resolve(path.dirname(path.join(publicDir, fromRel)), spec);
+    const targetRel = toPosix(path.relative(publicDir, absPath));
+    return { targetRel, absPath, isRootAbsolute: false };
+  }
+  return { targetRel: null, absPath: null, isRootAbsolute: false };
+}
+
+export function computeImportClosure(
+  publicDir,
+  entryRel,
+  {
+    allowRootAbsolute = true,
+    skipSpecifiers = WHITELISTED_EXTERNAL_SPECIFIERS,
+  } = {}
+) {
+  const visited = new Set();
+  const ordered = [];
+  const errors = [];
+
+  function visit(rel) {
+    if (visited.has(rel)) return;
+    const abs = path.join(publicDir, rel);
+    if (!fs.existsSync(abs)) {
+      errors.push(`Missing module in import closure (${rel})`);
+      return;
+    }
+    visited.add(rel);
+    ordered.push(rel);
+    if (rel.startsWith("vendor/")) return;
+
+    const src = fs.readFileSync(abs, "utf8");
+    for (const spec of parseStaticImports(src)) {
+      if (skipSpecifiers && skipSpecifiers.has(spec)) continue;
+      if (spec.startsWith("/unkernel/")) continue;
+      const resolved = resolvePublicSpec(publicDir, rel, spec);
+      if (!resolved.targetRel) continue;
+      if (resolved.isRootAbsolute && !allowRootAbsolute) {
+        errors.push(`Root-absolute specifier not allowed in closure (${rel} -> ${spec})`);
+        continue;
+      }
+      if (resolved.targetRel.startsWith("..")) {
+        errors.push(`Import escapes public directory (${rel} -> ${spec})`);
+        continue;
+      }
+      visit(resolved.targetRel);
+    }
+  }
+
+  visit(toPosix(entryRel));
+  return { files: ordered, errors };
+}
+
+export function injectModulePreloads(html, moduleRelPaths) {
+  const toInject = [];
+  for (const rel of moduleRelPaths || []) {
+    const href = `/${toPosix(rel).replace(/^\/+/, "")}`;
+    if (html.includes(`href="${href}"`) || html.includes(`href='${href}'`)) continue;
+    toInject.push(`  <link rel="modulepreload" href="${href}" />`);
+  }
+  if (toInject.length === 0) return html;
+  const block = `${toInject.join("\n")}\n`;
+  if (/<\/head>/i.test(html)) {
+    return html.replace(/<\/head>/i, `${block}</head>`);
+  }
+  return `${block}${html}`;
+}
 
 export function isJunkEntry(name) {
   const base = path.posix.basename(String(name || "").replace(/\\/g, "/"));
@@ -128,6 +312,8 @@ export function generateRuntimeConfigJs(envCfg, { liveViewer = false } = {}) {
         collabUrl: envCfg.collabUrl,
         shareOrigin: envCfg.shareOrigin,
         siteOrigin: envCfg.siteOrigin,
+        sandboxOrigin: envCfg.sandboxOrigin,
+        primaryOrigin: envCfg.primaryOrigin,
       };
   return `window.__LIVEMD_CONFIG__ = ${JSON.stringify(payload, null, 2)};\n`;
 }
@@ -157,6 +343,18 @@ ${robotsLine}
   Cache-Control: no-cache
 
 /terms.html
+  Cache-Control: no-cache
+
+/privacy
+  Cache-Control: no-cache
+
+/privacy/
+  Cache-Control: no-cache
+
+/abuse
+  Cache-Control: no-cache
+
+/abuse/
   Cache-Control: no-cache
 
 /sw.js
@@ -200,6 +398,18 @@ export function generateLiveViewerHeaders() {
 /terms.html
   Cache-Control: no-cache
 
+/privacy
+  Cache-Control: no-cache
+
+/privacy/
+  Cache-Control: no-cache
+
+/abuse
+  Cache-Control: no-cache
+
+/abuse/
+  Cache-Control: no-cache
+
 /sw.js
   Cache-Control: no-cache, no-store, must-revalidate
 
@@ -223,12 +433,13 @@ function ensureRuntimeConfigScript(html) {
   return `<script src="/runtime_config.js"></script>\n${html}`;
 }
 
-function prepareSiteHtml(rawHtml, envCfg) {
+function prepareSiteHtml(rawHtml, envCfg, appPreloadFiles = []) {
   let html = rawHtml;
   if (envCfg.env === "staging") {
     html = html.replaceAll("https://livemd.page/", `${envCfg.siteOrigin}/`);
     html = html.replaceAll("https://images.livemd.page", envCfg.imagesOrigin);
   }
+  html = injectModulePreloads(html, appPreloadFiles);
   return ensureRuntimeConfigScript(html);
 }
 
@@ -322,6 +533,15 @@ export function buildEnvBundles(
   const siteOutDir = path.join(repoRoot, envCfg.siteOutName);
   const liveOutDir = path.join(repoRoot, envCfg.liveOutName);
 
+  let appPreloadFiles = [];
+  if (fs.existsSync(path.join(publicDir, "app.js"))) {
+    const appClosure = computeImportClosure(publicDir, "app.js", { allowRootAbsolute: true });
+    if (appClosure.errors.length > 0) {
+      throw new Error(`app.js import closure failed (${appClosure.errors.join("; ")})`);
+    }
+    appPreloadFiles = appClosure.files;
+  }
+
   // ---- 1. Build main site bundle (.dist-prod / .dist-staging) ----
   fs.rmSync(siteOutDir, { recursive: true, force: true });
   fs.mkdirSync(siteOutDir, { recursive: true });
@@ -334,7 +554,11 @@ export function buildEnvBundles(
   if (!fs.existsSync(indexSrc)) {
     throw new Error(`Missing required site entrypoint (${indexSrc})`);
   }
-  const siteIndexHtml = prepareSiteHtml(fs.readFileSync(indexSrc, "utf8"), envCfg);
+  const siteIndexHtml = prepareSiteHtml(
+    fs.readFileSync(indexSrc, "utf8"),
+    envCfg,
+    appPreloadFiles
+  );
   fs.writeFileSync(path.join(siteOutDir, "index.html"), siteIndexHtml);
 
   // Copy stripped unkernel/dist (~3 MB dead Node/CLI/GPU/map/d.mts files removed)
@@ -367,8 +591,23 @@ export function buildEnvBundles(
   fs.rmSync(liveOutDir, { recursive: true, force: true });
   fs.mkdirSync(liveOutDir, { recursive: true });
 
+  let liveBundleFiles = [...LIVE_BUNDLE_REQUIRED_FILES];
+  if (fs.existsSync(path.join(publicDir, "share_viewer.js"))) {
+    const shareClosure = computeImportClosure(publicDir, "share_viewer.js", {
+      allowRootAbsolute: true,
+    });
+    if (shareClosure.errors.length === 0) {
+      liveBundleFiles = Array.from(
+        new Set([
+          ...liveBundleFiles,
+          ...shareClosure.files.filter((rel) => !rel.startsWith("unkernel/")),
+        ])
+      );
+    }
+  }
+
   const missingLiveFiles = [];
-  for (const relFile of LIVE_BUNDLE_REQUIRED_FILES) {
+  for (const relFile of liveBundleFiles) {
     const src = path.join(publicDir, relFile);
     if (!fs.existsSync(src)) {
       missingLiveFiles.push(relFile);
@@ -410,6 +649,8 @@ export function buildEnvBundles(
     env: envName,
     siteOutDir,
     liveOutDir,
+    appPreloadFiles,
+    liveBundleFiles,
     siteStats: walkStats(siteOutDir),
     liveStats: walkStats(liveOutDir),
     missingLiveFiles,

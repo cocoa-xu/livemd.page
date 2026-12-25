@@ -926,3 +926,643 @@ export async function writeCachedSnap(
 
   return doWrite();
 }
+
+// ============================================================================
+// 3-Tier OPFS Quota Pressure Monitoring, Persistence Negotiation, and Cache GC
+// ============================================================================
+
+export const SAFARI_STORAGE_TIP_STORAGE_KEY = "livemd_safari_storage_tip_dismissed";
+export const STORAGE_TIER1A_RATIO = 0.75;
+export const STORAGE_TIER1A_MIN_FREE_BYTES = 250 * 1024 * 1024;
+export const STORAGE_TIER1B_RATIO = 0.85;
+export const STORAGE_TIER1B_MIN_FREE_BYTES = 150 * 1024 * 1024;
+export const STORAGE_TIER3_RATIO = 0.90;
+export const STORAGE_TIER3_MIN_FREE_BYTES = 80 * 1024 * 1024;
+
+let silentPersistAttempted = false;
+let lastIdleQuotaSweepAtMs = 0;
+let idleQuotaSweepInFlight = null;
+
+function detectStoragePlatform(
+  nav = typeof navigator !== "undefined" ? navigator : null,
+  win = typeof window !== "undefined" ? window : null
+) {
+  const ua = String(nav?.userAgent || "");
+  const isFirefox = /firefox|fxios/i.test(ua);
+  const isSafari =
+    /safari/i.test(ua) &&
+    !/chrome|crios|chromium|android|edg|edga|edgios|opr|opera|firefox|fxios/i.test(ua);
+  let isStandalone = Boolean(nav?.standalone === true);
+  if (!isStandalone && typeof win?.matchMedia === "function") {
+    try {
+      isStandalone = Boolean(
+        win.matchMedia("(display-mode: standalone)")?.matches ||
+          win.matchMedia("(display-mode: fullscreen)")?.matches
+      );
+    } catch {}
+  }
+  return { isSafari, isFirefox, isStandalone };
+}
+
+export function withSnapLock(
+  fileName,
+  mode,
+  fn,
+  { onLocked = null, onError = null, nav = null } = {}
+) {
+  const lockApi = nav ? nav.locks : typeof navigator !== "undefined" ? navigator.locks : null;
+  if (lockApi && typeof lockApi.request === "function") {
+    return Promise.resolve()
+      .then(() =>
+        lockApi.request(`${LOCK_PREFIX}:${fileName}`, { mode, ifAvailable: true }, async (lock) => {
+          if (!lock) return onLocked ? await onLocked() : false;
+          return fn();
+        })
+      )
+      .catch((err) => (onError ? onError(err) : false));
+  }
+  return Promise.resolve().then(fn);
+}
+
+export function isTier1APressure(state) {
+  if (!state || typeof state !== "object") return false;
+  const ratioHit =
+    typeof state.ratio === "number" &&
+    Number.isFinite(state.ratio) &&
+    state.ratio >= STORAGE_TIER1A_RATIO;
+  const freeHit =
+    typeof state.freeBytes === "number" &&
+    Number.isFinite(state.freeBytes) &&
+    state.freeBytes < STORAGE_TIER1A_MIN_FREE_BYTES;
+  return ratioHit || freeHit;
+}
+
+export function isTier1BPressure(state) {
+  if (!state || typeof state !== "object") return false;
+  const ratioHit =
+    typeof state.ratio === "number" &&
+    Number.isFinite(state.ratio) &&
+    state.ratio >= STORAGE_TIER1B_RATIO;
+  const freeHit =
+    typeof state.freeBytes === "number" &&
+    Number.isFinite(state.freeBytes) &&
+    state.freeBytes < STORAGE_TIER1B_MIN_FREE_BYTES;
+  return ratioHit || freeHit;
+}
+
+export function isTier3Pressure(state) {
+  if (!state || typeof state !== "object") return false;
+  const ratioHit =
+    typeof state.ratio === "number" &&
+    Number.isFinite(state.ratio) &&
+    state.ratio >= STORAGE_TIER3_RATIO;
+  const freeHit =
+    typeof state.freeBytes === "number" &&
+    Number.isFinite(state.freeBytes) &&
+    state.freeBytes < STORAGE_TIER3_MIN_FREE_BYTES;
+  return ratioHit || freeHit;
+}
+
+export function formatStorageBytes(bytes) {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "";
+  if (bytes < 1024 * 1024) {
+    const kb = Math.max(0, Math.round(bytes / 1024));
+    return `${kb} KB`;
+  }
+  if (bytes < 1024 * 1024 * 1024) {
+    const mb = bytes / (1024 * 1024);
+    return mb >= 100 ? `${Math.round(mb)} MB` : `${mb.toFixed(1)} MB`;
+  }
+  const gb = bytes / (1024 * 1024 * 1024);
+  return gb >= 100 ? `${Math.round(gb)} GB` : `${gb.toFixed(1)} GB`;
+}
+
+export function formatStorageQuota(usage, quota) {
+  if (
+    typeof usage !== "number" ||
+    !Number.isFinite(usage) ||
+    usage < 0 ||
+    typeof quota !== "number" ||
+    !Number.isFinite(quota) ||
+    quota <= 0
+  ) {
+    return "";
+  }
+  return `${formatStorageBytes(usage)} / ${formatStorageBytes(quota)}`;
+}
+
+export async function getStorageResilienceState({
+  nav = typeof navigator !== "undefined" ? navigator : null,
+  win = typeof window !== "undefined" ? window : null,
+} = {}) {
+  const { isSafari, isFirefox, isStandalone } = detectStoragePlatform(nav, win);
+  const storage = nav?.storage || null;
+  const supported = Boolean(
+    storage && (typeof storage.estimate === "function" || typeof storage.persisted === "function")
+  );
+  const canPersist = Boolean(storage && typeof storage.persist === "function");
+
+  let persisted = null;
+  if (storage && typeof storage.persisted === "function") {
+    try {
+      persisted = Boolean(await storage.persisted());
+    } catch {
+      persisted = null;
+    }
+  }
+
+  let usage = null;
+  let quota = null;
+  if (storage && typeof storage.estimate === "function") {
+    try {
+      const est = await storage.estimate();
+      if (typeof est?.usage === "number" && Number.isFinite(est.usage) && est.usage >= 0) {
+        usage = est.usage;
+      }
+      if (typeof est?.quota === "number" && Number.isFinite(est.quota) && est.quota > 0) {
+        quota = est.quota;
+      }
+    } catch {}
+  }
+
+  const ratio =
+    usage !== null && quota !== null && quota > 0 ? Math.min(1, Math.max(0, usage / quota)) : null;
+  const freeBytes = usage !== null && quota !== null ? Math.max(0, quota - usage) : null;
+  const base = {
+    supported,
+    canPersist,
+    persisted,
+    usage,
+    quota,
+    ratio,
+    freeBytes,
+    isSafari,
+    isFirefox,
+    isStandalone,
+  };
+  const pressureLevel = isTier3Pressure(base)
+    ? "critical"
+    : isTier1BPressure(base)
+      ? "high"
+      : isTier1APressure(base)
+        ? "elevated"
+        : "normal";
+
+  return { ...base, pressureLevel };
+}
+
+export function resetStoragePersistenceSession() {
+  silentPersistAttempted = false;
+}
+
+export async function requestStoragePersistence({
+  interactive = false,
+  force = false,
+  nav = typeof navigator !== "undefined" ? navigator : null,
+  win = typeof window !== "undefined" ? window : null,
+} = {}) {
+  const { isFirefox } = detectStoragePlatform(nav, win);
+  const storage = nav?.storage || null;
+  if (!storage || typeof storage.persist !== "function") {
+    return {
+      supported: false,
+      persisted: false,
+      attempted: false,
+      skipped: true,
+      reason: "unsupported",
+    };
+  }
+
+  let currentPersisted = false;
+  if (typeof storage.persisted === "function") {
+    try {
+      currentPersisted = Boolean(await storage.persisted());
+    } catch {
+      currentPersisted = false;
+    }
+  }
+  if (currentPersisted) {
+    return {
+      supported: true,
+      persisted: true,
+      attempted: false,
+      skipped: false,
+      reason: "already-persisted",
+    };
+  }
+
+  if (isFirefox && !interactive) {
+    return {
+      supported: true,
+      persisted: false,
+      attempted: false,
+      skipped: true,
+      reason: "firefox-requires-gesture",
+    };
+  }
+
+  if (!interactive && !force && silentPersistAttempted) {
+    return {
+      supported: true,
+      persisted: false,
+      attempted: false,
+      skipped: true,
+      reason: "already-attempted",
+    };
+  }
+
+  if (!interactive) {
+    silentPersistAttempted = true;
+  }
+
+  try {
+    const granted = Boolean(await storage.persist());
+    return {
+      supported: true,
+      persisted: granted,
+      attempted: true,
+      skipped: false,
+      reason: granted ? "granted" : "denied",
+    };
+  } catch {
+    return {
+      supported: true,
+      persisted: false,
+      attempted: true,
+      skipped: false,
+      reason: "error",
+    };
+  }
+}
+
+export function shouldShowSafariStorageTip(
+  state,
+  {
+    storage = typeof localStorage !== "undefined" ? localStorage : null,
+    dismissedKey = SAFARI_STORAGE_TIP_STORAGE_KEY,
+  } = {}
+) {
+  if (!state || !state.isSafari || state.isStandalone || state.persisted !== false) {
+    return false;
+  }
+  try {
+    if (storage && storage.getItem(dismissedKey) === "1") {
+      return false;
+    }
+  } catch {}
+  return true;
+}
+
+export function dismissSafariStorageTip({
+  storage = typeof localStorage !== "undefined" ? localStorage : null,
+  dismissedKey = SAFARI_STORAGE_TIP_STORAGE_KEY,
+} = {}) {
+  try {
+    storage?.setItem(dismissedKey, "1");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function removeCacheEntryGuarded(dir, name, nav) {
+  const canonicalName = name.replace(/\.tmp$/, "");
+  return withSnapLock(
+    canonicalName,
+    "exclusive",
+    async () => {
+      try {
+        await dir.removeEntry(name);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    { nav }
+  );
+}
+
+export async function pruneOpfsSnapshotCache({
+  activeFileName = null,
+  keepCurrent = true,
+  onlyIfPressured = false,
+  nav = typeof navigator !== "undefined" ? navigator : null,
+  win = typeof window !== "undefined" ? window : null,
+  onLog = null,
+} = {}) {
+  const normalizedActive =
+    typeof activeFileName === "string" && activeFileName.trim()
+      ? activeFileName.trim().replace(/^livemd-snap-cache\//, "")
+      : null;
+
+  const stateBefore = await getStorageResilienceState({ nav, win });
+  const evictValidSnaps = !onlyIfPressured || !keepCurrent || isTier1APressure(stateBefore);
+
+  const emptyResult = {
+    tierApplied: "none",
+    removedFiles: [],
+    freedBytes: 0,
+    stateBefore,
+    stateAfter: stateBefore,
+  };
+
+  if (!(nav?.storage && typeof nav.storage.getDirectory === "function")) {
+    return emptyResult;
+  }
+
+  let dir = null;
+  try {
+    const root = await nav.storage.getDirectory();
+    dir = await root.getDirectoryHandle(CACHE_DIR, { create: false });
+  } catch {
+    dir = null;
+  }
+  if (!dir || typeof dir.entries !== "function") {
+    return emptyResult;
+  }
+
+  const entries = [];
+  try {
+    for await (const [name, handle] of dir.entries()) {
+      let size = 0;
+      if (handle && typeof handle.getFile === "function") {
+        try {
+          const f = await handle.getFile();
+          if (typeof f?.size === "number" && Number.isFinite(f.size) && f.size >= 0) {
+            size = f.size;
+          }
+        } catch {}
+      }
+      entries.push({ name, size });
+    }
+  } catch {
+    return emptyResult;
+  }
+
+  const removedFiles = [];
+  let freedBytes = 0;
+  let tierApplied = "none";
+
+  for (const item of entries) {
+    const isTmp = item.name.endsWith(".tmp");
+    const isOther = !normalizedActive || item.name !== normalizedActive;
+    if (isTmp || (evictValidSnaps && isOther)) {
+      const removed = await removeCacheEntryGuarded(dir, item.name, nav);
+      if (removed) {
+        removedFiles.push(item.name);
+        freedBytes += item.size;
+        if (evictValidSnaps) {
+          if (tierApplied === "none" || tierApplied === "tmp") tierApplied = "tier1a";
+        } else if (tierApplied === "none") {
+          tierApplied = "tmp";
+        }
+      }
+    }
+  }
+
+  if (evictValidSnaps) {
+    const stateMid = await getStorageResilienceState({ nav, win });
+    const activeEntry = normalizedActive
+      ? entries.find((item) => item.name === normalizedActive && !item.name.endsWith(".tmp"))
+      : null;
+    if (activeEntry && (!keepCurrent || isTier1BPressure(stateMid))) {
+      const removed = await removeCacheEntryGuarded(dir, activeEntry.name, nav);
+      if (removed) {
+        removedFiles.push(activeEntry.name);
+        freedBytes += activeEntry.size;
+        tierApplied = "tier1b";
+      }
+    }
+  }
+
+  const stateAfter =
+    removedFiles.length > 0 || evictValidSnaps
+      ? await getStorageResilienceState({ nav, win })
+      : stateBefore;
+  if (removedFiles.length > 0) {
+    const freedLabel = formatStorageBytes(freedBytes);
+    onLog?.(
+      `[opfs-cache] Pruned ${removedFiles.length} cached snapshot file(s) (${freedLabel || "0 KB"}, ${tierApplied})`
+    );
+  }
+
+  return {
+    tierApplied,
+    removedFiles,
+    freedBytes,
+    stateBefore,
+    stateAfter,
+  };
+}
+
+function classifyPressureTier(state) {
+  if (isTier3Pressure(state)) return "tier3";
+  if (isTier1BPressure(state)) return "tier1b";
+  if (isTier1APressure(state)) return "tier1a";
+  return "ok";
+}
+
+/**
+ * Inspect OPFS storage quota pressure across Tier 1A, Tier 1B, and Tier 3
+ * thresholds, optionally running automatic cache pruning before reporting the
+ * resulting state. Never throws.
+ */
+export async function checkOpfsQuotaPressure({
+  activeFileName = null,
+  autoPrune = true,
+  keepCurrent = true,
+  onLog = null,
+  onPressure = null,
+  nav = typeof navigator !== "undefined" ? navigator : null,
+  win = typeof window !== "undefined" ? window : null,
+} = {}) {
+  try {
+    let pruneRes = null;
+    let state;
+    if (autoPrune) {
+      pruneRes = await pruneOpfsSnapshotCache({
+        activeFileName,
+        keepCurrent,
+        onlyIfPressured: keepCurrent,
+        nav,
+        win,
+        onLog,
+      });
+      state = pruneRes.stateAfter || pruneRes.stateBefore;
+    } else {
+      state = await getStorageResilienceState({ nav, win });
+    }
+
+    const tier = classifyPressureTier(state);
+    const result = {
+      state,
+      tier,
+      pressureLevel: state.pressureLevel,
+      isTier1A: isTier1APressure(state),
+      isTier1B: isTier1BPressure(state),
+      isTier3: isTier3Pressure(state),
+      pruned: Boolean(pruneRes && pruneRes.removedFiles.length > 0),
+      tierApplied: pruneRes ? pruneRes.tierApplied : "none",
+      removedFiles: pruneRes ? pruneRes.removedFiles : [],
+      freedBytes: pruneRes ? pruneRes.freedBytes : 0,
+      pruneRes,
+    };
+
+    if (typeof onPressure === "function" && tier !== "ok") {
+      try {
+        onPressure(result);
+      } catch {}
+    }
+
+    return result;
+  } catch {
+    const fallbackState = {
+      supported: false,
+      canPersist: false,
+      persisted: null,
+      usage: null,
+      quota: null,
+      ratio: null,
+      freeBytes: null,
+      isSafari: false,
+      isFirefox: false,
+      isStandalone: false,
+      pressureLevel: "normal",
+    };
+    return {
+      state: fallbackState,
+      tier: "ok",
+      pressureLevel: "normal",
+      isTier1A: false,
+      isTier1B: false,
+      isTier3: false,
+      pruned: false,
+      tierApplied: "none",
+      removedFiles: [],
+      freedBytes: 0,
+      pruneRes: null,
+    };
+  }
+}
+
+export function resetIdleQuotaSweepState() {
+  lastIdleQuotaSweepAtMs = 0;
+  idleQuotaSweepInFlight = null;
+}
+
+/**
+ * Schedule a debounced idle-time OPFS quota pressure check and cache sweep.
+ * Returns { cancel, promise } where cancel() aborts a pending sweep and
+ * promise resolves to the checkOpfsQuotaPressure result or null if skipped.
+ */
+export function scheduleIdleQuotaSweep({
+  activeFileName = null,
+  keepCurrent = true,
+  autoPrune = true,
+  delayMs = 250,
+  idleTimeoutMs = 3000,
+  minIntervalMs = 30_000,
+  force = false,
+  signal = null,
+  onLog = null,
+  onPressure = null,
+  onComplete = null,
+  nav = typeof navigator !== "undefined" ? navigator : null,
+  win = typeof window !== "undefined" ? window : null,
+} = {}) {
+  if (signal?.aborted) {
+    return { cancel() {}, promise: Promise.resolve(null) };
+  }
+  const nowMs = Date.now();
+  if (!force && lastIdleQuotaSweepAtMs > 0 && nowMs - lastIdleQuotaSweepAtMs < minIntervalMs) {
+    return { cancel() {}, promise: Promise.resolve(null) };
+  }
+  if (idleQuotaSweepInFlight && !force) {
+    return { cancel() {}, promise: idleQuotaSweepInFlight };
+  }
+
+  let settled = false;
+  let scheduledHandle = null;
+  let scheduledIsIdle = false;
+  let resolveOuter = null;
+
+  const schedRoot = win || (typeof globalThis !== "undefined" ? globalThis : null);
+  const reqIdle = typeof schedRoot?.requestIdleCallback === "function" ? schedRoot.requestIdleCallback.bind(schedRoot) : null;
+  const cancelIdle = typeof schedRoot?.cancelIdleCallback === "function" ? schedRoot.cancelIdleCallback.bind(schedRoot) : null;
+
+  const clearScheduled = () => {
+    if (scheduledHandle === null) return;
+    if (scheduledIsIdle && cancelIdle) {
+      try {
+        cancelIdle(scheduledHandle);
+      } catch {}
+    } else {
+      clearTimeout(scheduledHandle);
+    }
+    scheduledHandle = null;
+  };
+
+  const onAbort = () => {
+    cancel();
+  };
+
+  const cancel = () => {
+    if (settled) return;
+    settled = true;
+    clearScheduled();
+    signal?.removeEventListener?.("abort", onAbort);
+    resolveOuter?.(null);
+  };
+
+  const promise = new Promise((resolve) => {
+    resolveOuter = resolve;
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+
+    const runSweep = () => {
+      scheduledHandle = null;
+      if (settled || signal?.aborted) {
+        cancel();
+        return;
+      }
+      signal?.removeEventListener?.("abort", onAbort);
+      lastIdleQuotaSweepAtMs = Date.now();
+
+      const activeRun = checkOpfsQuotaPressure({
+        activeFileName,
+        autoPrune,
+        keepCurrent,
+        onLog,
+        onPressure,
+        nav,
+        win,
+      })
+        .then((res) => {
+          if (typeof onComplete === "function") {
+            try {
+              onComplete(res);
+            } catch {}
+          }
+          return res;
+        })
+        .finally(() => {
+          if (idleQuotaSweepInFlight === activeRun) {
+            idleQuotaSweepInFlight = null;
+          }
+        });
+
+      idleQuotaSweepInFlight = activeRun;
+      settled = true;
+      resolve(activeRun);
+    };
+
+    if (reqIdle) {
+      scheduledIsIdle = true;
+      scheduledHandle = reqIdle(runSweep, { timeout: Math.max(0, Number(idleTimeoutMs) || 3000) });
+    } else {
+      scheduledIsIdle = false;
+      scheduledHandle = setTimeout(runSweep, Math.max(0, Number(delayMs) || 0));
+    }
+  });
+
+  return { cancel, promise };
+}

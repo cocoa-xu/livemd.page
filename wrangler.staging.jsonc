@@ -5,11 +5,34 @@
   "main": "site-worker.js",
   "compatibility_date": "2026-12-01",
   "routes": [
+    // Uncomment once sandbox-staging.livemd.page DNS is configured
+    // { "pattern": "sandbox-staging.livemd.page", "custom_domain": true },
     { "pattern": "staging.livemd.page", "custom_domain": true }
   ],
+  "vars": {
+    "SANDBOX_HOSTS": "sandbox-staging.livemd.page",
+    "SANDBOX_ORIGIN": "https://sandbox-staging.livemd.page",
+    "PRIMARY_ORIGIN": "https://staging.livemd.page"
+  },
   "assets": {
     "directory": "./.dist-staging",
     "binding": "ASSETS",
-    "run_worker_first": ["/", "/index.html", "/terms", "/terms/", "/terms.html", "/s/*", "/livebook", "/livebook/*"]
+    "run_worker_first": [
+      "/",
+      "/index.html",
+      "/runtime_config.js",
+      "/terms",
+      "/terms/",
+      "/terms.html",
+      "/privacy",
+      "/privacy/",
+      "/abuse",
+      "/abuse/",
+      "/robots.txt",
+      "/.well-known/security.txt",
+      "/s/*",
+      "/livebook",
+      "/livebook/*"
+    ]
   }
 }

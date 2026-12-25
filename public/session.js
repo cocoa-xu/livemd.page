@@ -21,6 +21,19 @@ export const PREBOOT_DEFAULT_MAC = "02:4c:69:76:65:01";
 
 let zstdWorkerReqId = 1;
 
+/**
+ * Build fetch init options for cross-origin manifest, snapshot, and kernel
+ * asset requests so main-thread and worker fetches share the same HTTP cache
+ * partition and reject unexpected redirects.
+ */
+export function buildAssetFetchInit(extra = {}) {
+  return {
+    credentials: "same-origin",
+    redirect: "error",
+    ...extra,
+  };
+}
+
 function normalizeSha256Hex(raw) {
   if (typeof raw !== "string") return "";
   const trimmed = raw.trim().toLowerCase();
@@ -565,10 +578,13 @@ export async function fetchPrebootSnapshotBytes(preboot, onProgress = null) {
     } catch {}
   }
 
-  const res = await fetch(url, {
-    mode: "cors",
-    cache: evictedStaleHit ? "no-store" : "force-cache",
-  });
+  const res = await fetch(
+    url,
+    buildAssetFetchInit({
+      mode: "cors",
+      cache: evictedStaleHit ? "no-store" : "force-cache",
+    })
+  );
   if (!res.ok) throw new Error(`Preboot snapshot HTTP ${res.status}`);
 
   const total = Number(res.headers.get("content-length")) || expectedBytes || 0;
@@ -817,7 +833,11 @@ export function buildFallbackManifest(cfg) {
   };
 }
 
-export async function fetchImageManifest(manifestUrl, timeoutMs = 4500, { allowedOrigins = null } = {}) {
+export async function fetchImageManifest(
+  manifestUrl,
+  timeoutMs = 4500,
+  { allowedOrigins = null, cache = null } = {}
+) {
   if (!manifestUrl) return null;
   if (allowedOrigins) {
     const urlCheck = validateManifestOrigins(
@@ -829,7 +849,11 @@ export async function fetchImageManifest(manifestUrl, timeoutMs = 4500, { allowe
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(manifestUrl, { cache: "no-cache", signal: ctrl.signal });
+    const fetchOpts = buildAssetFetchInit({
+      signal: ctrl.signal,
+      ...(typeof cache === "string" && cache ? { cache } : {}),
+    });
+    const res = await fetch(manifestUrl, fetchOpts);
     if (!res.ok) return null;
     const data = await res.json();
     if (!data?.version || !data?.images?.debian?.url || !data?.images?.runtime?.url) {
@@ -851,7 +875,13 @@ export async function fetchAppVersion(timeoutMs = 3500) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch("/version.json", { cache: "no-store", signal: ctrl.signal });
+    const res = await fetch(
+      "/version.json",
+      buildAssetFetchInit({
+        cache: "no-store",
+        signal: ctrl.signal,
+      })
+    );
     if (!res.ok) return null;
     return await res.json();
   } catch {

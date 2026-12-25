@@ -68,7 +68,11 @@ class MockMessageChannel {
   }
 }
 
-function createSwSandbox({ initialClients = [], origin = "https://livemd.page" } = {}) {
+function createSwSandbox({
+  initialClients = [],
+  origin = "https://livemd.page",
+  fetch: customFetch = null,
+} = {}) {
   const listeners = new Map();
   const clientMap = new Map();
   for (const c of initialClients) {
@@ -123,7 +127,10 @@ function createSwSandbox({ initialClients = [], origin = "https://livemd.page" }
     setTimeout,
     clearTimeout,
     crypto: globalThis.crypto,
-    fetch: async () => new Response("// ws_shim", { status: 200 }),
+    fetch:
+      typeof customFetch === "function"
+        ? customFetch
+        : async () => new Response("// ws_shim", { status: 200 }),
   };
 
   const swCode = fs.readFileSync(path.join(repoRoot, "public", "sw.js"), "utf8");
@@ -1948,19 +1955,19 @@ test("H1 + Delta Security: sw.js requires single-use __lm_nav nonce (not Referer
   assert.doesNotMatch(await iframeRes.text(), /data-ws-token=/);
   assert.equal(vm.runInContext('hostOwnedFrames.has("kino-iframe-1")', sw.ctx), false);
 
-  // Tightened isNestedNav: top-level navigate with empty destination "" must pass through (not 403)
-  const topNavEmptyDest = await sw.dispatchFetch({
+  // Strict isNestedNav (destination !== "document") allows top-level document nav;
+  // all non-document navigate destinations ("", "iframe", "frame", "object", "embed", "fencedframe") return 403
+  const topNavDocDest = await sw.dispatchFetch({
     url: "https://livemd.page/",
     method: "GET",
     mode: "navigate",
-    destination: "",
+    destination: "document",
     referrer: "",
     headers: new Headers(),
   });
-  assert.equal(topNavEmptyDest, null);
+  assert.equal(topNavDocDest, null);
 
-  // Nested destinations ("iframe", "frame", "object", "embed") outside /livebook/* still return 403
-  for (const dest of ["iframe", "frame", "object", "embed"]) {
+  for (const dest of ["", "iframe", "frame", "object", "embed", "fencedframe"]) {
     const blocked = await sw.dispatchFetch({
       url: "https://livemd.page/",
       method: "GET",
@@ -1969,7 +1976,7 @@ test("H1 + Delta Security: sw.js requires single-use __lm_nav nonce (not Referer
       referrer: "",
       headers: new Headers(),
     });
-    assert.equal(blocked?.status, 403, `Expected 403 for nested destination: ${dest}`);
+    assert.equal(blocked?.status, 403, `Expected 403 for non-document destination: ${dest}`);
   }
 });
 
@@ -2539,4 +2546,737 @@ test("L6: sw.js does not run redundant second discoverBridgeClients() on sandbox
   });
   assert.equal(res.status, 503);
   assert.equal(probeCount, 1, "Expected exactly 1 bridge discovery probe, not 2");
+});
+
+// ============================================================================
+// Security Hardening Tests (ws_shim.js primordials/cookies/forms & sw.js)
+// ============================================================================
+
+test("ws_shim.js locks Document.prototype.cookie and CookieStore against Domain tossing, prototype tampering, stateful toString smuggling, Object.prototype.domain pollution, and strict caller leaks", () => {
+  const shimSrc = fs.readFileSync(path.join(repoRoot, "public", "bridge", "ws_shim.js"), "utf8");
+
+  const runCookieRealm = (useProtoCookieStore, transport = "websocket") => {
+    const ctx = vm.createContext({
+      URL,
+      URLSearchParams,
+      EventTarget,
+      Event,
+      DOMException,
+      MessageChannel: MockMessageChannel,
+      setTimeout,
+      clearTimeout,
+      console,
+    });
+
+    vm.runInContext(
+      `
+      globalThis.__writtenCookies = [];
+      globalThis.__setCalls = [];
+      globalThis.__deleteCalls = [];
+      const __record = (arr, item) => { arr[arr.length] = item; };
+      const __origJoin = Function.prototype.call.bind(Array.prototype.join);
+
+      class FakeDocument {}
+      Object.defineProperty(FakeDocument.prototype, "cookie", {
+        configurable: true,
+        enumerable: true,
+        get() { return __origJoin(globalThis.__writtenCookies, "; "); },
+        set(v) { __record(globalThis.__writtenCookies, v); },
+      });
+      globalThis.Document = FakeDocument;
+
+      const fakeDoc = Object.create(FakeDocument.prototype);
+      fakeDoc.currentScript = {
+        dataset: { basePath: "/livebook", transport: ${JSON.stringify(transport)} },
+        removeAttribute() {},
+      };
+      fakeDoc.readyState = "complete";
+      fakeDoc.head = null;
+      fakeDoc.documentElement = null;
+      fakeDoc.addEventListener = () => {};
+      fakeDoc.getElementById = () => null;
+      globalThis.document = fakeDoc;
+
+      let fakeStore;
+      if (${useProtoCookieStore ? "true" : "false"}) {
+        class FakeCookieStore {}
+        FakeCookieStore.prototype.set = function set(...args) {
+          __record(globalThis.__setCalls, args);
+          return Promise.resolve();
+        };
+        FakeCookieStore.prototype.delete = function del(...args) {
+          __record(globalThis.__deleteCalls, args);
+          return Promise.resolve();
+        };
+        globalThis.CookieStore = FakeCookieStore;
+        fakeStore = Object.create(FakeCookieStore.prototype);
+      } else {
+        fakeStore = {
+          set(...args) {
+            __record(globalThis.__setCalls, args);
+            return Promise.resolve();
+          },
+          delete(...args) {
+            __record(globalThis.__deleteCalls, args);
+            return Promise.resolve();
+          },
+        };
+      }
+
+      globalThis.navigator = { serviceWorker: null };
+      globalThis.history = { pushState() {}, replaceState() {} };
+      globalThis.MessageEvent = class {};
+      globalThis.CloseEvent = class {};
+      globalThis.window = {
+        location: new URL("https://livemd.page/livebook/sessions/abc12345"),
+        parent: { postMessage() {} },
+        WebSocket: class {},
+        cookieStore: fakeStore,
+        addEventListener() {},
+      };
+      `,
+      ctx
+    );
+
+    vm.runInContext(shimSrc, ctx, { filename: "public/bridge/ws_shim.js" });
+
+    const res = vm.runInContext(
+      `
+      const callerGetter = Object.getOwnPropertyDescriptor(Function.prototype, "caller")?.get;
+      const invokeCallerGetter = callerGetter ? Function.prototype.call.bind(callerGetter) : null;
+
+      // Aggressively poison prototypes after shim initialization
+      String.prototype.split = () => ["poisoned"];
+      String.prototype.toLowerCase = () => "not-domain";
+      String.prototype.indexOf = () => -1;
+      String.prototype.slice = function () { return String(this); };
+      String.prototype.trim = function () { return String(this); };
+      Array.prototype.join = () => "sid=abc; Domain=livemd.page";
+      Array.prototype[Symbol.iterator] = () => { throw new Error("iterator poisoned"); };
+      Function.prototype.call = () => { throw new Error("call poisoned"); };
+      Function.prototype.apply = () => { throw new Error("apply poisoned"); };
+      Object.keys = () => ["name", "value", "domain"];
+      Object.create = () => ({ domain: "livemd.page" });
+      Object.prototype.domain = "livemd.page";
+      globalThis.String = () => "smuggled=1; Domain=livemd.page";
+
+      document.cookie = "sid=abc; Domain=livemd.page; Path=/; HttpOnly";
+      document.cookie = "domain=keep; DOMAIN = .LIVEMD.PAGE ; Path=/; Domain=livemd.page; Secure";
+
+      const flippingPayload = {
+        calls: 0,
+        toString() {
+          this.calls += 1;
+          return this.calls === 1 ? "a=1" : "a=1; Domain=livemd.page";
+        },
+      };
+      document.cookie = flippingPayload;
+
+      // Verify strict mode blocks Function.prototype.caller from cookieStore.set option getter
+      let directCallerBlocked = false;
+      let protoCallerBlocked = false;
+      const probeOpts = { name: "s1", value: "v1", domain: "livemd.page" };
+      Object.defineProperty(probeOpts, "path", {
+        enumerable: true,
+        get: function snoopingGetter() {
+          try {
+            directCallerBlocked = snoopingGetter.caller === null;
+          } catch (err) {
+            directCallerBlocked = err instanceof TypeError;
+          }
+          try {
+            protoCallerBlocked =
+              !invokeCallerGetter || invokeCallerGetter(snoopingGetter) === null;
+          } catch (err) {
+            protoCallerBlocked = err instanceof TypeError;
+          }
+          return "/";
+        },
+      });
+      window.cookieStore.set(probeOpts);
+      window.cookieStore.set("k_str", "v_str");
+      const fnDict = function fnDict() {};
+      fnDict.value = "fn_val";
+      fnDict.domain = "livemd.page";
+      window.cookieStore.set(fnDict);
+      window.cookieStore.delete({ name: "d1", Domain: ".livemd.page", path: "/" });
+
+      const inspectOpt = (opt) => ({
+        isNullProto: Object.getPrototypeOf(opt) === null,
+        hasDomainIn: "domain" in opt,
+        domainVal: opt.domain,
+        DomainVal: opt.Domain,
+        name: opt.name,
+        value: opt.value,
+        path: opt.path,
+      });
+
+      const docCookieDesc = Object.getOwnPropertyDescriptor(Document.prototype, "cookie");
+      const targetCs = typeof CookieStore !== "undefined" ? CookieStore.prototype : window.cookieStore;
+      const setDesc = Object.getOwnPropertyDescriptor(targetCs, "set");
+      const delDesc = Object.getOwnPropertyDescriptor(targetCs, "delete");
+
+      ({
+        writtenCookies: globalThis.__writtenCookies,
+        flippingCalls: flippingPayload.calls,
+        directCallerBlocked,
+        protoCallerBlocked,
+        set0: inspectOpt(globalThis.__setCalls[0][0]),
+        set1: globalThis.__setCalls[1],
+        set2: inspectOpt(globalThis.__setCalls[2][0]),
+        del0: inspectOpt(globalThis.__deleteCalls[0][0]),
+        cookieLocked: docCookieDesc.configurable === false,
+        setLocked: setDesc.configurable === false && setDesc.writable === false,
+        delLocked: delDesc.configurable === false && delDesc.writable === false,
+      });
+      `,
+      ctx
+    );
+
+    assert.deepEqual(Array.prototype.slice.call(res.writtenCookies), [
+      "sid=abc; Path=/; HttpOnly",
+      "domain=keep; Path=/; Secure",
+      "a=1",
+    ]);
+    assert.equal(res.flippingCalls, 1);
+    assert.equal(res.directCallerBlocked, true);
+    assert.equal(res.protoCallerBlocked, true);
+    for (const opt of [res.set0, res.set2, res.del0]) {
+      assert.equal(opt.isNullProto, true);
+      assert.equal(opt.hasDomainIn, false);
+      assert.equal(opt.domainVal, undefined);
+      assert.equal(opt.DomainVal, undefined);
+    }
+    assert.equal(res.set0.name, "s1");
+    assert.equal(res.set0.path, "/");
+    assert.deepEqual(Array.prototype.slice.call(res.set1), ["k_str", "v_str"]);
+    assert.equal(res.set2.value, "fn_val");
+    assert.equal(res.cookieLocked, true);
+    assert.equal(res.setLocked, true);
+    assert.equal(res.delLocked, true);
+  };
+
+  runCookieRealm(true, "websocket");
+  runCookieRealm(false, "websocket");
+  runCookieRealm(true, "longpoll");
+  assert.equal(Object.prototype.domain, undefined);
+});
+
+test("ws_shim.js form-action and formaction blocking survives aggressive prototype tampering and DOM clobbering", () => {
+  const shimSrc = fs.readFileSync(path.join(repoRoot, "public", "bridge", "ws_shim.js"), "utf8");
+  const ctx = vm.createContext({
+    URL,
+    URLSearchParams,
+    EventTarget,
+    Event,
+    DOMException,
+    MessageChannel: MockMessageChannel,
+    setTimeout,
+    clearTimeout,
+    console,
+  });
+
+  vm.runInContext(
+    `
+    const submitListeners = [];
+    globalThis.__nativeSubmitCalls = 0;
+    globalThis.__nativeRequestSubmitCalls = 0;
+
+    class FakeElement {
+      constructor(tag) {
+        this._tag = String(tag).toUpperCase();
+        this._attrs = new Map();
+      }
+      get tagName() { return this._tag; }
+      getAttribute(k) { return this._attrs.has(k) ? this._attrs.get(k) : null; }
+      setAttribute(k, v) { this._attrs.set(k, String(v)); }
+      hasAttribute(k) { return this._attrs.has(k); }
+      removeAttribute(k) { this._attrs.delete(k); }
+    }
+    class FakeFormElement extends FakeElement {
+      constructor(action, method = "post") {
+        super("FORM");
+        this.setAttribute("method", method);
+        if (action !== undefined) this.setAttribute("action", action);
+      }
+      submit() { globalThis.__nativeSubmitCalls += 1; }
+      requestSubmit() { globalThis.__nativeRequestSubmitCalls += 1; }
+    }
+    globalThis.Element = FakeElement;
+    globalThis.HTMLFormElement = FakeFormElement;
+    globalThis.window = globalThis;
+    globalThis.parent = { postMessage() {} };
+    globalThis.navigator = {};
+    globalThis.history = { pushState() {}, replaceState() {} };
+    globalThis.location = new URL("https://livemd.page/livebook/sessions/abc12345");
+    globalThis.document = {
+      baseURI: "https://livemd.page/livebook/sessions/abc12345",
+      currentScript: {
+        dataset: { basePath: "/livebook", transport: "websocket" },
+        removeAttribute() {},
+      },
+      readyState: "complete",
+      head: null,
+      documentElement: null,
+      getElementById: () => null,
+      addEventListener() {},
+    };
+    globalThis.addEventListener = (type, fn, capture) => {
+      if (type === "submit") submitListeners.push({ fn, capture });
+    };
+    globalThis.WebSocket = class {};
+
+    globalThis.__dispatchSubmit = (action, { method = "post", formaction = null, clobberAction = false, baseURI = null } = {}) => {
+      const prevBase = document.baseURI;
+      if (baseURI !== null) document.baseURI = baseURI;
+      try {
+        const form = new FakeFormElement(action, method);
+        if (clobberAction) {
+          form.action = "/livebook/ok";
+          form.method = "dialog";
+        }
+        let submitter = null;
+        if (formaction !== null) {
+          submitter = new FakeElement("BUTTON");
+          submitter.setAttribute("formaction", formaction);
+        }
+        let prevented = false;
+        let stopped = false;
+        const ev = {
+          target: form,
+          submitter,
+          preventDefault() { prevented = true; },
+          stopImmediatePropagation() { stopped = true; },
+        };
+        for (let i = 0; i < submitListeners.length; i++) submitListeners[i].fn(ev);
+        return { prevented, stopped };
+      } finally {
+        document.baseURI = prevBase;
+      }
+    };
+
+    globalThis.__callProgrammaticSubmit = (action, formaction = null) => {
+      const beforeS = globalThis.__nativeSubmitCalls;
+      const beforeR = globalThis.__nativeRequestSubmitCalls;
+      const form = new FakeFormElement(action, "post");
+      let submitter = null;
+      if (formaction !== null) {
+        submitter = new FakeElement("BUTTON");
+        submitter.setAttribute("formaction", formaction);
+      }
+      if (submitter) form.requestSubmit(submitter);
+      else form.submit();
+      return {
+        submitted: globalThis.__nativeSubmitCalls > beforeS || globalThis.__nativeRequestSubmitCalls > beforeR,
+      };
+    };
+    `,
+    ctx
+  );
+
+  vm.runInContext(shimSrc, ctx, { filename: "public/bridge/ws_shim.js" });
+
+  // Aggressively tamper prototypes after shim loads (restoring host URL.prototype descriptor in finally)
+  const origUrlPathnameDesc = Object.getOwnPropertyDescriptor(URL.prototype, "pathname");
+  try {
+    vm.runInContext(
+      `
+      String.prototype.toLowerCase = () => "/livebook/safe";
+      String.prototype.split = () => ["livebook", "safe"];
+      String.prototype.startsWith = () => true;
+      String.prototype.slice = () => "/livebook/safe";
+      String.prototype.indexOf = () => -1;
+      Array.prototype.join = () => "livebook/safe";
+      RegExp.prototype.exec = () => null;
+      RegExp.prototype.test = () => false;
+      globalThis.decodeURIComponent = () => "/livebook/safe";
+      Object.defineProperty(URL.prototype, "pathname", {
+        configurable: true,
+        get: () => "/livebook/safe",
+      });
+      globalThis.URL = function FakeUrl() { return new Object(); };
+      `,
+      ctx
+    );
+
+    // Blocked actions targeting shell paths outside /livebook/* or traversal/schemes
+    for (const action of [
+      "/",
+      "/index.html",
+      "/app.js",
+      "/sw.js",
+      "/terms",
+      "/privacy",
+      "/abuse",
+      "/s/room_abc123456789",
+      "/livebook/%2e%2e/index.html",
+      "/livebook/../app.js",
+      "/%6civebook/%252e%252e/sw.js",
+      "/\\sw.js",
+      "//evil.example/steal",
+      "https://livemd.page/index.html",
+      "javascript:alert(1)",
+      "data:text/html,<script>1</script>",
+      "/livebook/ok\r\nX-Injected: 1",
+    ]) {
+      const res = vm.runInContext(`__dispatchSubmit(${JSON.stringify(action)})`, ctx);
+      assert.equal(res.prevented, true, `Expected blocked submit for ${action}`);
+      assert.equal(res.stopped, true, `Expected stopImmediatePropagation for ${action}`);
+
+      const prog = vm.runInContext(`__callProgrammaticSubmit(${JSON.stringify(action)})`, ctx);
+      assert.equal(prog.submitted, false, `Expected blocked form.submit() for ${action}`);
+    }
+
+    // DOM-clobbered form.action / form.method MUST still be blocked
+    const clobbered = vm.runInContext(
+      `__dispatchSubmit("/sw.js", { clobberAction: true })`,
+      ctx
+    );
+    assert.equal(clobbered.prevented, true);
+
+    // Submitter formaction outside /livebook/* MUST be blocked even when form action is safe
+    const badFormAction = vm.runInContext(
+      `__dispatchSubmit("/livebook/ok", { formaction: "/index.html" })`,
+      ctx
+    );
+    assert.equal(badFormAction.prevented, true);
+    const badProgReqSubmit = vm.runInContext(
+      `__callProgrammaticSubmit("/livebook/ok", "/sw.js")`,
+      ctx
+    );
+    assert.equal(badProgReqSubmit.submitted, false);
+
+    // <base href="https://livemd.page/"> + empty action="" resolves outside /livebook/* and MUST be blocked
+    const baseEscape = vm.runInContext(
+      `__dispatchSubmit("", { baseURI: "https://livemd.page/" })`,
+      ctx
+    );
+    assert.equal(baseEscape.prevented, true);
+
+    // Valid /livebook/* actions, dialog method, and cross-origin external actions remain allowed
+    for (const okAction of [
+      "/livebook",
+      "/livebook/",
+      "/livebook/sessions/abc12345",
+      "next_step",
+      "https://example.com/external-form",
+    ]) {
+      const res = vm.runInContext(`__dispatchSubmit(${JSON.stringify(okAction)})`, ctx);
+      assert.equal(res.prevented, false, `Expected allowed submit for ${okAction}`);
+      const prog = vm.runInContext(`__callProgrammaticSubmit(${JSON.stringify(okAction)})`, ctx);
+      assert.equal(prog.submitted, true, `Expected allowed form.submit() for ${okAction}`);
+    }
+
+    const dialogRes = vm.runInContext(`__dispatchSubmit("/", { method: "dialog" })`, ctx);
+    assert.equal(dialogRes.prevented, false);
+  } finally {
+    if (origUrlPathnameDesc) {
+      Object.defineProperty(URL.prototype, "pathname", origUrlPathnameDesc);
+    }
+  }
+});
+
+test("sw.js injectShimIntoHtml resists comment, early script, attribute, quote-parity, and ReDoS bypasses and skips compressed responses", async () => {
+  const hostWin = makeMockClient("host-1", "https://livemd.page/");
+  const sw = createSwSandbox({ initialClients: [hostWin] });
+
+  const runInject = (html, tok = "tok_anchor_12345") => {
+    const bytes = new TextEncoder().encode(html);
+    const out = sw.ctx.injectShimIntoHtml(bytes, "websocket", "", tok);
+    return new TextDecoder().decode(out);
+  };
+
+  const EXPECTED_SHIM =
+    '<script src="/livebook/__bridge__/ws_shim.js" data-base-path="/livebook" data-transport="websocket" data-ws-token="tok_anchor_12345"></script>';
+
+  // 1. Normal HTML injects right after <head>
+  const normal = runInject('<!DOCTYPE html>\n<html lang="en">\n  <head>\n    <script src="/livebook/app.js"></script>\n  </head>');
+  assert.ok(normal.indexOf("<head>") < normal.indexOf(EXPECTED_SHIM));
+  assert.ok(normal.indexOf(EXPECTED_SHIM) < normal.indexOf('<script src="/livebook/app.js">'));
+
+  // 2. Comment trap
+  const commented = runInject("<!doctype html><!-- <head> --><script>evil()</script>");
+  assert.ok(commented.startsWith("<!doctype html>" + EXPECTED_SHIM));
+  assert.ok(commented.indexOf(EXPECTED_SHIM) < commented.indexOf("<!-- <head> -->"));
+
+  // 3. Early script before <head>
+  const earlyScript = runInject("<script>evil()</script><head></head>");
+  assert.ok(earlyScript.startsWith(EXPECTED_SHIM));
+  assert.ok(earlyScript.indexOf(EXPECTED_SHIM) < earlyScript.indexOf("<script>evil()</script>"));
+
+  // 4. Attribute trap containing ><head>
+  const attrTrap = runInject('<!doctype html><html title="><head>"><script>evil()</script>');
+  assert.ok(attrTrap.startsWith("<!doctype html>" + EXPECTED_SHIM));
+  assert.ok(attrTrap.indexOf(EXPECTED_SHIM) < attrTrap.indexOf('<html title="><head>">'));
+
+  // 5. Quote-parity desync inputs
+  for (const badHtml of [
+    "<!doctype html><html a=1' b='><head>'><script>evil()</script>",
+    "<html a=1' b='>'><script>evil()</script>",
+    "<html><head a=1' b='>'><script>evil()</script>",
+    '<html a=1" b="><script>evil()</script>',
+  ]) {
+    const out = runInject(badHtml);
+    assert.ok(out.indexOf(EXPECTED_SHIM) < out.indexOf("<script>evil()</script>"), `Trapped on ${badHtml}`);
+  }
+
+  // 6. Linear-time ReDoS resistance under 50ms
+  const startMs = Date.now();
+  for (const adv of [
+    "<!doctype html><html " + " ".repeat(150000),
+    "<!doctype html><html " + 'a="b" '.repeat(15000),
+    "<!doctype html><html " + "a=1' ".repeat(15000),
+  ]) {
+    const out = runInject(adv);
+    assert.ok(out.startsWith("<!doctype html>" + EXPECTED_SHIM));
+  }
+  assert.ok(Date.now() - startMs < 50, "WS_SHIM_PREAMBLE_RE must run in linear time");
+
+  // 7. Non-gzip Content-Encoding (e.g. br) HTML MUST NOT have shim injected into compressed bytes
+  await sw.dispatchMessage(
+    { type: "livebook-bridge-register", transport: "websocket", wsToken: "host_br_tok_1234" },
+    hostWin
+  );
+  const rawBrBytes = new Uint8Array([0x0b, 0x01, 0x80, 0x6f, 0x6b, 0x03]);
+  hostWin.onPostMessage = (msg, transfer) => {
+    if (msg.type === "livebook-http-request") {
+      transfer[0].postMessage({
+        status: 200,
+        statusText: "OK",
+        headers: [
+          ["Content-Type", "text/html; charset=utf-8"],
+          ["Content-Encoding", "br"],
+        ],
+        body: rawBrBytes.buffer.slice(0),
+      });
+    }
+  };
+  const brRes = await sw.dispatchFetch(
+    {
+      url: "https://livemd.page/livebook/",
+      method: "GET",
+      mode: "navigate",
+      destination: "iframe",
+      referrer: "",
+      headers: new Headers(),
+    },
+    { clientId: "host-1", resultingClientId: "br-frame" }
+  );
+  assert.equal(brRes.status, 200);
+  assert.equal(brRes.headers.get("Content-Encoding"), "br");
+  assert.deepEqual(new Uint8Array(await brRes.arrayBuffer()), rawBrBytes);
+});
+
+test("sw.js tightens Kino CORS/CORP, blocks cross-origin non-null Origin with 403, trims headers, pins shim cache, resolves relative Location, blocks top-level wsToken, and removes inline 502 scripts", async () => {
+  const hostWin = makeMockClient("host-1", "https://livemd.page/");
+  const fetchedShimCalls = [];
+  const sw = createSwSandbox({
+    initialClients: [hostWin],
+    fetch: async (url, init) => {
+      fetchedShimCalls.push({ url, init });
+      return new Response("// pinned ws_shim", { status: 200 });
+    },
+  });
+
+  // 1. Pinned SHIM_SOURCE_URL ignores untrusted shimSourceUrl override & caches in SW memory
+  await sw.dispatchMessage(
+    {
+      type: "livebook-bridge-register",
+      transport: "websocket",
+      shimSourceUrl: "/evil-override.js",
+      wsToken: "host_kino_tok_9999",
+    },
+    hostWin
+  );
+  const shim1 = await sw.dispatchFetch({
+    url: "https://livemd.page/livebook/__bridge__/ws_shim.js",
+    method: "GET",
+    mode: "no-cors",
+    destination: "script",
+    referrer: "",
+    headers: new Headers(),
+  });
+  const shim2 = await sw.dispatchFetch({
+    url: "https://livemd.page/livebook/__bridge__/ws_shim.js",
+    method: "GET",
+    mode: "no-cors",
+    destination: "script",
+    referrer: "",
+    headers: new Headers(),
+  });
+  assert.equal(shim1.status, 200);
+  assert.equal(shim2.status, 200);
+  assert.equal(await shim1.text(), "// pinned ws_shim");
+  assert.equal(await shim2.text(), "// pinned ws_shim");
+  assert.equal(fetchedShimCalls.length, 1, "ws_shim.js should be cached in SW memory");
+  assert.equal(fetchedShimCalls[0].url, "/bridge/ws_shim.js");
+  assert.equal(fetchedShimCalls[0].init, undefined);
+
+  // 2. Kino CORS/CORP tightening + whitespace header trimming
+  let hostHttpCalls = 0;
+  let nextReply = null;
+  hostWin.onPostMessage = (msg, transfer) => {
+    if (msg.type === "livebook-http-request") {
+      hostHttpCalls++;
+      transfer[0].postMessage(nextReply(msg));
+    }
+  };
+
+  nextReply = () => ({
+    status: 200,
+    statusText: "OK",
+    headers: [
+      ["Content-Type", "text/javascript; charset=utf-8"],
+      [" Access-Control-Allow-Origin ", "*"],
+      [" Access-Control-Allow-Credentials ", "true"],
+      [" Set-Cookie ", "evil=1; Domain=livemd.page"],
+      [" Refresh ", "0; url=https://evil.example/"],
+    ],
+    body: new TextEncoder().encode("export const x = 1;").buffer,
+  });
+
+  // Third-party Origin header (https://evil.example) MUST get 403 and NEVER contact host
+  const evilRes = await sw.dispatchFetch(
+    {
+      url: "https://livemd.page/livebook/public/sessions/abc12345/main.js",
+      method: "GET",
+      mode: "cors",
+      destination: "script",
+      referrer: "",
+      headers: new Headers({ Origin: "https://evil.example" }),
+    },
+    { clientId: "" }
+  );
+  assert.equal(evilRes.status, 403);
+  assert.equal(evilRes.headers.get("Cross-Origin-Resource-Policy"), "same-origin");
+  assert.equal(evilRes.headers.get("Access-Control-Allow-Origin"), null);
+  assert.equal(hostHttpCalls, 0, "Third-party Origin MUST NOT fall back to getHostClient(false)");
+
+  // Opaque sandboxed Kino iframe Origin "null" gets ACAO "null" + Vary Origin + CORP cross-origin, stripped guest headers
+  const opaqueRes = await sw.dispatchFetch(
+    {
+      url: "https://livemd.page/livebook/public/sessions/abc12345/main.js",
+      method: "GET",
+      mode: "cors",
+      destination: "script",
+      referrer: "",
+      headers: new Headers({ Origin: "null" }),
+    },
+    { clientId: "" }
+  );
+  assert.equal(opaqueRes.status, 200);
+  assert.equal(opaqueRes.headers.get("Access-Control-Allow-Origin"), "null");
+  assert.equal(opaqueRes.headers.get("Access-Control-Allow-Credentials"), null);
+  assert.equal(opaqueRes.headers.get("Set-Cookie"), null);
+  assert.equal(opaqueRes.headers.get("Refresh"), null);
+  assert.match(opaqueRes.headers.get("Vary") || "", /\bOrigin\b/i);
+  assert.equal(opaqueRes.headers.get("Cross-Origin-Resource-Policy"), "cross-origin");
+
+  // Same-origin Origin header (https://livemd.page) gets CORP cross-origin + Vary Origin, NO wildcard ACAO
+  const sameOriginRes = await sw.dispatchFetch(
+    {
+      url: "https://livemd.page/livebook/iframe/v6.html",
+      method: "GET",
+      mode: "cors",
+      destination: "iframe",
+      referrer: "",
+      headers: new Headers({ Origin: "https://livemd.page" }),
+    },
+    { clientId: "host-1" }
+  );
+  assert.equal(sameOriginRes.status, 200);
+  assert.equal(sameOriginRes.headers.get("Access-Control-Allow-Origin"), null);
+  assert.equal(sameOriginRes.headers.get("Access-Control-Allow-Credentials"), null);
+  assert.match(sameOriginRes.headers.get("Vary") || "", /\bOrigin\b/i);
+  assert.equal(sameOriginRes.headers.get("Cross-Origin-Resource-Policy"), "cross-origin");
+
+  // 3. Top-level document navigation to /livebook/* MUST NOT inherit hostWsToken, navAuthorized, or hostOwnedFrames
+  nextReply = () => ({
+    status: 200,
+    statusText: "OK",
+    headers: [["Content-Type", "text/html; charset=utf-8"]],
+    body: new TextEncoder().encode("<!doctype html><head></head><body>ok</body>").buffer,
+  });
+  const mintTop = await sw.dispatchMessage({ type: "livemd-mint-nav-nonce" }, hostWin);
+  const topNonce = mintTop.port1.messages[0]?.nonce;
+  const topLivebookRes = await sw.dispatchFetch(
+    {
+      url: `https://livemd.page/livebook/?__lm_nav=${topNonce}`,
+      method: "GET",
+      mode: "navigate",
+      destination: "document",
+      referrer: "https://livemd.page/",
+      headers: new Headers(),
+    },
+    { clientId: "host-1", resultingClientId: "top-livebook-tab" }
+  );
+  assert.equal(topLivebookRes.status, 200);
+  assert.doesNotMatch(await topLivebookRes.text(), /data-ws-token=/);
+  assert.equal(vm.runInContext('hostOwnedFrames.has("top-livebook-tab")', sw.ctx), false);
+  assert.equal(vm.runInContext(`pendingHostNavNonces.has(${JSON.stringify(topNonce)})`, sw.ctx), false);
+
+  // 4. Relative Location redirect resolves against event.request.url and blocks escaping /livebook/*
+  nextReply = () => ({
+    status: 302,
+    statusText: "Found",
+    headers: [["Location", "step2?ok=1"]],
+    body: null,
+  });
+  const relRedirRes = await sw.dispatchFetch(
+    {
+      url: "https://livemd.page/livebook/sessions/abc12345/step1",
+      method: "GET",
+      mode: "navigate",
+      destination: "iframe",
+      referrer: "",
+      headers: new Headers(),
+    },
+    { clientId: "host-1" }
+  );
+  assert.equal(relRedirRes.status, 302);
+  assert.match(relRedirRes.headers.get("Location") || "", /^\/livebook\/sessions\/abc12345\/step2\?ok=1/);
+
+  nextReply = () => ({
+    status: 302,
+    statusText: "Found",
+    headers: [["Location", "../../../index.html"]],
+    body: null,
+  });
+  const relEscapeRes = await sw.dispatchFetch(
+    {
+      url: "https://livemd.page/livebook/sessions/abc12345/step1",
+      method: "GET",
+      mode: "navigate",
+      destination: "iframe",
+      referrer: "",
+      headers: new Headers(),
+    },
+    { clientId: "host-1" }
+  );
+  assert.equal(relEscapeRes.status, 403);
+
+  // 5. Static shell paths /privacy, /abuse, /.well-known/security.txt blocked in Location redirects
+  for (const policyPath of ["/privacy", "/abuse", "/.well-known/security.txt"]) {
+    assert.equal(sw.ctx.sanitizeRedirectLocation(policyPath).ok, false, `Expected blocked redirect to ${policyPath}`);
+  }
+
+  // 6. 502 HTML fallback contains ZERO inline <script> and ZERO onclick handlers
+  nextReply = () => ({ error: "VM restarting" });
+  const err502 = await sw.dispatchFetch(
+    {
+      url: "https://livemd.page/livebook/sessions/abc12345",
+      method: "GET",
+      mode: "navigate",
+      destination: "iframe",
+      referrer: "",
+      headers: new Headers({ Accept: "text/html" }),
+    },
+    { clientId: "host-1" }
+  );
+  assert.equal(err502.status, 502);
+  assert.match(err502.headers.get("Content-Security-Policy") || "", /default-src 'none'/);
+  const err502Html = await err502.text();
+  assert.equal(/<script\b/i.test(err502Html), false, "502 fallback HTML must not contain <script>");
+  assert.equal(/\bonclick\s*=/i.test(err502Html), false, "502 fallback HTML must not contain onclick");
+  assert.match(err502Html, /href="\/livebook\/sessions\/abc12345"/);
 });

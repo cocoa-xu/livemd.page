@@ -1,11 +1,21 @@
 // ============================================================================
-// LiveMD Import / Export Utilities:
+// LiveMD Import / Export Utilities
 //   - Zero-dependency Stored (method 0) ZIP archive builder with valid CRC-32
 //   - Shareable zero-server #notebook= / #repro= base64url-gzip URL fragments
-//   - Strict HTTPS-only External Notebook URL validator & GitHub/Gist normalizer
+//   - Strict HTTPS-only External Notebook URL validator and GitHub/Gist normalizer
 //   - Public GitHub / GitLab Repository Spec Parser, Archive Proxy URL Builder,
-//     Fetcher & Safe Streaming tar.gz Extractor (USTAR / PAX / GNU LongName)
+//     Fetcher and Safe Streaming tar.gz Extractor (USTAR / PAX / GNU LongName)
 // ============================================================================
+
+import {
+  checkBlockedHost,
+  extractRawHostname,
+  hasPathTraversal,
+  hasTrailingDotHostname,
+  isExternalLoopbackOrLocalHost,
+  isLoopbackHost,
+  isSameOriginTarget,
+} from "./url_ssrf.js";
 
 const utf8Enc = new TextEncoder();
 const utf8Dec = new TextDecoder();
@@ -291,7 +301,7 @@ export function hasNotebookFragment(hashStr) {
 }
 
 /**
- * Encode a single .livemd notebook into a zero-server URL fragment:
+ * Encode a single .livemd notebook into a zero-server URL fragment
  *   #notebook=<base64url-gzip>  (or #repro=<base64url-gzip> when opts.prefix === "repro")
  */
 export async function encodeNotebookFragment(
@@ -381,13 +391,8 @@ export async function decodeNotebookFragment(
 }
 
 // ============================================================================
-// 3. Strict HTTPS-Only External Notebook URL Validator & Normalizer
+// 3. Strict HTTPS-Only External Notebook URL Validator and Normalizer
 // ============================================================================
-
-function isLocalLoopbackHost(hostname) {
-  const h = String(hostname || "").toLowerCase();
-  return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
-}
 
 function safeDecodePathSegment(seg) {
   try {
@@ -405,14 +410,19 @@ function ensureLivemdFileName(rawSeg, fallback = "notebook.livemd") {
 
 /**
  * Validate an external notebook URL strictly (HTTPS-only by default; optional
- * dev-only loopback HTTP when `allowLocalHttp: true`), normalizing GitHub
- * blob/raw, GitHub Gist, and GitLab blob links cleanly.
+ * dev-only loopback HTTP when `allowLocalHttp` is true), enforcing canonical
+ * SSRF protection against private, loopback, metadata, IPv6, local,
+ * trailing-dot, and same-origin targets, and normalizing GitHub blob/raw,
+ * GitHub Gist, and GitLab blob links cleanly.
  *
  * @param {string} rawUrl
- * @param {{ allowLocalHttp?: boolean }} [opts]
+ * @param {{ allowLocalHttp?: boolean, selfOrigin?: string | null }} [opts]
  * @returns {{ fetchUrl: string, fileName: string, displayHost: string }}
  */
-export function validateExternalNotebookUrl(rawUrl, { allowLocalHttp = false } = {}) {
+export function validateExternalNotebookUrl(
+  rawUrl,
+  { allowLocalHttp = false, selfOrigin = undefined } = {}
+) {
   if (typeof rawUrl !== "string") {
     throw new Error("Notebook URL must be a string");
   }
@@ -426,24 +436,20 @@ export function validateExternalNotebookUrl(rawUrl, { allowLocalHttp = false } =
   if (/[\u0000-\u001f\u007f\s]/.test(trimmed)) {
     throw new Error("Notebook URL contains disallowed whitespace or control characters");
   }
-
-  const rawPathAndRest = trimmed.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/?#]*/, "");
-  const rawPathOnly = rawPathAndRest.split(/[?#]/)[0];
-  let decodedRawPath = rawPathOnly;
-  let rawConverged = false;
-  for (let pass = 0; pass < 4; pass++) {
-    if (decodedRawPath.includes("..") || decodedRawPath.includes("\\")) {
-      throw new Error("Path traversal is not allowed in notebook URL");
-    }
-    const next = safeDecodePathSegment(decodedRawPath);
-    if (next === decodedRawPath) {
-      rawConverged = true;
-      break;
-    }
-    decodedRawPath = next;
+  if (trimmed.includes("\\")) {
+    throw new Error("Backslashes are not allowed in notebook URL");
   }
-  if (!rawConverged || decodedRawPath.includes("..") || decodedRawPath.includes("\\")) {
-    throw new Error("Path traversal or non-converging encoding is not allowed in notebook URL");
+
+  const schemeEnd = trimmed.indexOf("://");
+  if (schemeEnd !== -1) {
+    const afterAuthority = trimmed.slice(schemeEnd + 3);
+    const pathStart = afterAuthority.indexOf("/");
+    if (pathStart !== -1) {
+      const rawPathOnly = afterAuthority.slice(pathStart).split(/[?#]/)[0];
+      if (hasPathTraversal(rawPathOnly)) {
+        throw new Error("Path traversal or non-converging encoding is not allowed in notebook URL");
+      }
+    }
   }
 
   let u;
@@ -453,15 +459,47 @@ export function validateExternalNotebookUrl(rawUrl, { allowLocalHttp = false } =
     throw new Error("Invalid notebook URL format");
   }
 
-  if (u.username || u.password) {
+  const authorityMatch = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/([^/?#]*)/.exec(trimmed);
+  if (u.username || u.password || (authorityMatch && authorityMatch[1].includes("@"))) {
     throw new Error("Credentials in notebook URLs are not allowed");
   }
 
+  const rawHostname = extractRawHostname(trimmed);
+  if (hasTrailingDotHostname(rawHostname) || hasTrailingDotHostname(u.hostname)) {
+    throw new Error("Trailing-dot hostnames are not allowed in notebook URL");
+  }
+  if (rawHostname.includes("%") || u.hostname.includes("%")) {
+    throw new Error("IPv6 zone identifiers are not allowed in notebook URL");
+  }
+
   const isHttps = u.protocol === "https:";
-  const isAllowedDevLocalHttp =
-    Boolean(allowLocalHttp) && u.protocol === "http:" && isLocalLoopbackHost(u.hostname);
+  const isLoopback = isLoopbackHost(u.hostname) && isLoopbackHost(rawHostname);
+  const isAllowedDevLocalHttp = Boolean(allowLocalHttp) && u.protocol === "http:" && isLoopback;
   if (!isHttps && !isAllowedDevLocalHttp) {
     throw new Error("Only https:// notebook URLs are allowed");
+  }
+
+  const resolvedSelfOrigin =
+    selfOrigin !== undefined
+      ? selfOrigin
+      : typeof location !== "undefined" && location?.origin && location.origin !== "null"
+        ? location.origin
+        : null;
+  if (resolvedSelfOrigin && isSameOriginTarget(u, resolvedSelfOrigin)) {
+    throw new Error("Same-origin notebook URLs are blocked");
+  }
+
+  if (!isAllowedDevLocalHttp) {
+    const blockedErr = checkBlockedHost(u.hostname);
+    if (blockedErr) {
+      throw new Error(blockedErr);
+    }
+    if (
+      isExternalLoopbackOrLocalHost(u.hostname) ||
+      isExternalLoopbackOrLocalHost(rawHostname)
+    ) {
+      throw new Error("Blocked loopback, private, metadata, or local notebook URL host");
+    }
   }
 
   const host = u.hostname.toLowerCase();
@@ -785,7 +823,7 @@ export function isLikelyRepoImportInput(rawInput) {
 
 /**
  * Parse a GitHub or GitLab repository specification into a normalized object.
- * Supports:
+ * Supports
  *   - `owner/repo`
  *   - `owner/repo@ref`
  *   - `github:owner/repo[@ref]`
@@ -1606,8 +1644,8 @@ export async function extractTarGzArchive(gzipBytesOrStream, opts = {}) {
 
     const isRegularFile = typeflag === "0" || typeflag === "\0" || typeflag === "";
     if (!isRegularFile) {
-      // Reject non-regular entries from extraction: directories ("5"), symlinks ("2"),
-      // hardlinks ("1"), character/block devices ("3"/"4"), FIFOs ("6")
+      // Reject non-regular entries from extraction (directories "5", symlinks "2",
+      // hardlinks "1", character/block devices "3"/"4", FIFOs "6")
       skippedCount += 1;
       offset = nextOffset;
       continue;

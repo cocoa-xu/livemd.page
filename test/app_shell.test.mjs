@@ -136,9 +136,16 @@ test("every DOM ID referenced by $(\"...\") in app.js exists in public/index.htm
 });
 
 test("every imported symbol from local public/ modules in app.js actually exists", async () => {
-  const importRe = /^import\s+\{([\s\S]*?)\}\s+from\s+["'](\/[^"']+)["'];/gm;
-  const matches = Array.from(appSrc.matchAll(importRe));
-  assert.ok(matches.length >= 10, `Expected at least 10 module imports, found ${matches.length}`);
+  const staticImportRe = /^import\s+\{([\s\S]*?)\}\s+from\s+["'](\/[^"']+)["'];/gm;
+  const dynamicImportRe = /\bimport\(\s*["'](\/[^"']+\.js)["']\s*\)/g;
+  const staticMatches = Array.from(appSrc.matchAll(staticImportRe));
+  const dynamicSpecs = Array.from(new Set(Array.from(appSrc.matchAll(dynamicImportRe), (m) => m[1])));
+  assert.ok(staticMatches.length >= 8, `Expected at least 8 static module imports, found ${staticMatches.length}`);
+  assert.ok(dynamicSpecs.length >= 4, `Expected at least 4 lazy dynamic module imports, found ${dynamicSpecs.length}`);
+  assert.ok(
+    staticMatches.length + dynamicSpecs.length >= 12,
+    `Expected at least 12 total local module imports, found ${staticMatches.length + dynamicSpecs.length}`
+  );
 
   const origLocation = globalThis.location;
   const origWindow = globalThis.window;
@@ -158,7 +165,7 @@ test("every imported symbol from local public/ modules in app.js actually exists
   }
 
   try {
-    for (const m of matches) {
+    for (const m of staticMatches) {
       const names = m[1]
         .split(",")
         .map((s) => s.trim())
@@ -175,6 +182,10 @@ test("every imported symbol from local public/ modules in app.js actually exists
           `Symbol "${sym}" imported from ${spec} is not exported by ${filePath}`
         );
       }
+    }
+    for (const spec of dynamicSpecs) {
+      const filePath = path.join(PUBLIC_DIR, spec.replace(/^\/+/, ""));
+      assert.ok(fs.existsSync(filePath), `Dynamically imported module missing on disk: ${spec}`);
     }
   } finally {
     if (origLocation === undefined) delete globalThis.location;
@@ -368,7 +379,7 @@ test("app.js satisfies Sprint 1, 2, and 3 integration and security contracts", (
   assert.ok(appSrc.includes("ev.source !== livebookIframe.contentWindow"));
 
   // P0-3 preboot entropy & secret rotation
-  assert.ok(appSrc.includes("runPrePaintEntropyReseed(vm, sessionEntropy)"));
+  assert.ok(appSrc.includes("runPrePaintEntropyReseed(vm, sessionEntropy,"));
   assert.ok(appSrc.includes("LIVEBOOK_SECRET_KEY_BASE="));
   assert.ok(appSrc.includes("/opt/livemd/rel/bin/livebook rpc"));
 
@@ -910,21 +921,29 @@ test("HIGH-1 & HIGH-2: buildGuestPathGuardSh denyLivebookData blocks .livebook &
   assert.equal(okOut.exitCode, 0);
 });
 
-test("MEDIUM-1 & MEDIUM-2: tar import hardens caps/local/symlinks/flags, eliminates .tmp.$$, and hardens curl", async () => {
-  // MEDIUM-2: zero .tmp.$$ anywhere in app.js, uses mktemp, re-checks realpath -m after mkdir -p, adds -g --proto-redir
+test("MEDIUM-1 & MEDIUM-2: tar import hardens caps/local/symlinks/newlines/flags, eliminates .tmp.$$, and forbids guest curl fallback", async () => {
+  // MEDIUM-2: zero .tmp.$$ anywhere in app.js, uses mktemp and umask 077, re-checks realpath -m after mkdir -p
   assert.equal(appSrc.includes(".tmp.$$"), false, "app.js must not use predictable .tmp.$$ temp paths");
   assert.ok(appSrc.includes('mktemp "$(dirname -- "$1")/.livemd.tmp.XXXXXX"'));
-  assert.ok(appSrc.includes('-g --proto "${protoRule}" --proto-redir "${protoRule}"'));
 
+  // hostImportNotebookUrl must use redirect: "error" and never fall back to guest curl
   const importUrlSrc = extractFunctionSource(appSrc, "async function hostImportNotebookUrl(");
-  const mkdirIdx = importUrlSrc.indexOf('mkdir -p -- "$(dirname -- "$1")"');
-  const realpathAfterMkdir = importUrlSrc.indexOf('realpath -m -- "$(dirname -- "$1")"', mkdirIdx);
-  assert.ok(mkdirIdx > 0 && realpathAfterMkdir > mkdirIdx, "hostImportNotebookUrl must re-verify parent realpath after mkdir -p");
+  assert.ok(importUrlSrc.includes('redirect: "error"'), "hostImportNotebookUrl must enforce redirect: error");
+  assert.equal(importUrlSrc.includes("curl"), false, "hostImportNotebookUrl must not fall back to guest curl");
+  assert.ok(importUrlSrc.includes("hostWriteFileBytes("), "hostImportNotebookUrl must write via atomic hostWriteFileBytes");
 
-  // MEDIUM-1: hostImportDriveTar enforces 256 MiB compressed cap, 512 MiB decompressed cap, local block, symlink traversal block, and safe tar flags
+  const writeBytesSrc = extractFunctionSource(appSrc, "async function hostWriteFileBytes(");
+  assert.ok(writeBytesSrc.includes("umask 077"), "hostWriteFileBytes must set umask 077");
+  const mkdirIdx = writeBytesSrc.indexOf('mkdir -p -- "$(dirname -- "$1")"');
+  const realpathAfterMkdir = writeBytesSrc.indexOf('realpath -m -- "$(dirname -- "$1")"', mkdirIdx);
+  assert.ok(mkdirIdx > 0 && realpathAfterMkdir > mkdirIdx, "hostWriteFileBytes must re-verify parent realpath after mkdir -p");
+
+  // MEDIUM-1: hostImportDriveTar enforces 256 MiB compressed cap, 512 MiB decompressed cap, local block, symlink traversal block, newline guard, and safe tar flags
   const tarSrc = extractFunctionSource(appSrc, "async function hostImportDriveTar(");
   assert.ok(tarSrc.includes("MAX_IMPORT_TAR_COMPRESSED_BYTES"));
   assert.ok(tarSrc.includes("MAX_IMPORT_TAR_DECOMPRESSED_BYTES"));
+  assert.ok(tarSrc.includes("umask 077"));
+  assert.ok(tarSrc.includes("--quoting-style=escape"));
   assert.ok(tarSrc.includes("tar -tvzf"));
   assert.ok(tarSrc.includes("local|local/*)"));
   assert.ok(tarSrc.includes('if [ -L "$_probe" ]; then'));
@@ -1408,4 +1427,215 @@ test("H2, H3, H4, M2, M5, M6, L1-L5: app.js runtime & failover correctness contr
   const takeOverSrc = extractFunctionSource(appSrc, "async function requestTakeOverFromPeer(");
   assert.ok(takeOverSrc.includes("requestSwOpfsHandoff("));
   assert.ok(takeOverSrc.includes('callHostRpc("relinquishHost")'));
+});
+
+// ============================================================================
+// Frontend Hardening, Trust Isolation, POSIX/OPFS Durability, and Perf Tests
+// ============================================================================
+
+test("validateWispUrl accepts wss and loopback ws, and blocks non-loopback ws, credentials, metadata, and trailing dots", async () => {
+  const ssrf = await import(pathToFileURL(path.join(PUBLIC_DIR, "url_ssrf.js")).href);
+  const wispSrc = extractFunctionSource(appSrc, "function validateWispUrl(");
+  const ctx = {
+    URL,
+    String,
+    extractRawHostname: ssrf.extractRawHostname,
+    hasTrailingDotHostname: ssrf.hasTrailingDotHostname,
+    checkBlockedHost: ssrf.checkBlockedHost,
+    isExternalLoopbackOrLocalHost: ssrf.isExternalLoopbackOrLocalHost,
+    isLoopbackHost: ssrf.isLoopbackHost,
+  };
+  vm.runInNewContext(wispSrc, ctx);
+
+  assert.equal(ctx.validateWispUrl("").ok, true);
+  assert.equal(ctx.validateWispUrl("", { allowEmpty: false }).ok, false);
+  assert.equal(ctx.validateWispUrl("wss://wisp.livemd.page/").ok, true);
+  assert.equal(ctx.validateWispUrl("ws://127.0.0.1:6001/").ok, true);
+  assert.equal(ctx.validateWispUrl("ws://localhost:6001/").ok, true);
+  assert.equal(ctx.validateWispUrl("ws://[::1]:6001/").ok, true);
+
+  for (const bad of [
+    "ws://wisp.livemd.page/",
+    "http://wisp.livemd.page/",
+    "wss://user:pass@wisp.livemd.page/",
+    "wss://wisp.livemd.page/#frag",
+    "wss://wisp.livemd.page./",
+    "wss://169.254.169.254/",
+    "wss://10.0.0.1/",
+    "wss://[fd00:ec2::254]/",
+    "wss://[fe80::1%25eth0]/",
+    "wss://metadata.google.internal/",
+    "wss://service.local/",
+  ]) {
+    assert.equal(ctx.validateWispUrl(bad).ok, false, `Expected validateWispUrl to reject ${bad}`);
+  }
+});
+
+test("allowLocalMount false blocks /mnt/local and /home/user/local and buildGuestPathGuardSh checks intermediate symlinks", () => {
+  const normSrc = extractFunctionSource(appSrc, "function normalizeGuestPath(");
+  const guardSrc = extractFunctionSource(appSrc, "function buildGuestPathGuardSh(");
+  const ctx = {
+    PERSONAL_DRIVE_ROOT: "/home/user",
+    WORKSPACE_ROOT: "/workspace",
+    LOCAL_MOUNT_ROOT: "/mnt/local",
+    activeLocalMount: { name: "local" },
+  };
+  vm.runInNewContext(`${normSrc}\n${guardSrc}`, ctx);
+
+  assert.throws(
+    () => ctx.normalizeGuestPath("/mnt/local/secret.txt", { allowLocalMount: false }),
+    /mounted local folder.*restricted|not allowed/i
+  );
+  assert.throws(
+    () => ctx.normalizeGuestPath("/home/user/local/secret.txt", { localMountActive: true, allowLocalMount: false }),
+    /mounted local folder.*restricted|not allowed/i
+  );
+  const blockedLocalGuard = ctx.buildGuestPathGuardSh("$1", "/mnt/local/secret.txt", { allowLocalMount: false });
+  assert.match(blockedLocalGuard, /Access to mounted local folder is restricted/);
+  assert.match(blockedLocalGuard, /exit 1/);
+
+  // Intermediate path segment symlink walk is emitted for nested paths
+  const nestedGuard = ctx.buildGuestPathGuardSh("$1", "/home/user/a/b/c.livemd");
+  assert.ok(nestedGuard.includes('while [ -n "$_gp_rel" ]; do'));
+  assert.ok(nestedGuard.includes('[ -L "$_gp_cur" ]'));
+
+  // AI host RPC always forces allowLocalMount false and denyLivebookData true
+  const aiRpcSrc = extractFunctionSource(appSrc, "function callAiHostRpc(");
+  assert.ok(aiRpcSrc.includes("allowLocalMount: false"));
+  assert.ok(aiRpcSrc.includes("denyLivebookData: true"));
+});
+
+test("buildLivebookStartCmd quotes validated origin and exports BEAM allocator and compiler flags", () => {
+  const genSrc = extractFunctionSource(appSrc, "function generateBrowserEntropyPayload(");
+  const startSrc = extractFunctionSource(appSrc, "function buildLivebookStartCmd(");
+  const ctx = {
+    crypto: globalThis.crypto,
+    Uint8Array,
+    Uint32Array,
+    Array,
+    btoa,
+    Math,
+    String,
+    location: { origin: "https://evil.test/$(id)" },
+    guestPkgRelayReady: false,
+    shQuote: (v) => `'${String(v).replace(/'/g, "'\\''")}'`,
+    BEAM_ERL_OPTIONS: "+fnu +MBas aobf +MHas aobf +MBlmbcs 512 +MHlmbcs 512 +MBsmbcs 128 +MHsmbcs 128",
+    DEV_ERL_COMPILER_OPTIONS: "[no_ssa_opt,no_bool_opt,no_bsm_opt,no_share_opt,no_recv_opt,no_postopt,no_throw_opt]",
+  };
+  vm.runInNewContext(`${genSrc}\n${startSrc}`, ctx);
+
+  // Malicious origin falls back to safe default origin and is shell-quoted
+  const cmdEvil = ctx.buildLivebookStartCmd();
+  assert.equal(cmdEvil.includes("$(id)"), false);
+  assert.ok(cmdEvil.includes("LIVEBOOK_IFRAME_URL='https://livemd.page/livebook/iframe/v6.html'"));
+  assert.ok(cmdEvil.includes("ELIXIR_ERL_OPTIONS="));
+  assert.ok(cmdEvil.includes("+MBas aobf"));
+  assert.ok(cmdEvil.includes("ERL_COMPILER_OPTIONS="));
+  assert.ok(cmdEvil.includes("no_ssa_opt"));
+
+  // Valid origin is preserved and shell-quoted
+  ctx.location = { origin: "https://staging.livemd.page" };
+  const cmdGood = ctx.buildLivebookStartCmd();
+  assert.ok(cmdGood.includes("LIVEBOOK_IFRAME_URL='https://staging.livemd.page/livebook/iframe/v6.html'"));
+});
+
+test("getCompiledKernelModule uses WebAssembly.compileStreaming when application/wasm is served", async () => {
+  const kernelSrc = extractFunctionSource(appSrc, "function getCompiledKernelModule(");
+  const validWasmBytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+  let streamingCalls = 0;
+  let bufferedCalls = 0;
+
+  const kCtx = {
+    configuredCpus: 8,
+    compiledKernelCache: new Map(),
+    sha256Hex: async () => "0".repeat(64),
+    Uint8Array,
+    Promise,
+    fetch: async () =>
+      new Response(validWasmBytes, {
+        status: 200,
+        headers: { "content-type": "application/wasm" },
+      }),
+    WebAssembly: {
+      compileStreaming: async () => {
+        streamingCalls++;
+        return { streamed: true };
+      },
+      compile: async () => {
+        bufferedCalls++;
+        return { buffered: true };
+      },
+    },
+  };
+  vm.runInNewContext(kernelSrc, kCtx);
+
+  const mod = await kCtx.getCompiledKernelModule({
+    version: "0.4.0",
+    kernels: { smp: { url: "https://images.livemd.page/k.wasm", sha256: "a".repeat(64) } },
+  });
+  assert.deepEqual(mod, { streamed: true });
+  assert.equal(streamingCalls, 1);
+  assert.equal(bufferedCalls, 0);
+});
+
+test("app.js enforces POSIX/OPFS durability, monotonic trust isolation, and performance optimizations", () => {
+  // Zero decodeSnapshot main-thread 2 GiB spike; direct raw Uint8Array transfer & LZ4 kwsnap3 suspend
+  assert.equal(appSrc.includes("decodeSnapshot"), false, "app.js must not call decodeSnapshot on main thread");
+  assert.ok(appSrc.includes("transferRestore: true"));
+  assert.ok(appSrc.includes('encodeSnapshot(snap, { format: "kwsnap3", compression: "lz4" })'));
+
+  // Matching HTTP cache partition for background OPFS preboot cache (no double 28 MB download)
+  const bgCacheSrc = extractFunctionSource(appSrc, "function scheduleBackgroundOpfsCacheFromUrl(");
+  assert.ok(bgCacheSrc.includes('credentials: "same-origin"'));
+  assert.equal(bgCacheSrc.includes('credentials: "omit"'), false);
+
+  // Merged post-preboot OPFS mount + entropy + durability flags + symlink guards
+  const mountSrc = extractFunctionSource(appSrc, "async function mountOpfsDrivesAfterPreboot(");
+  assert.ok(mountSrc.includes("noatime,nodelalloc,commit=1"));
+  assert.ok(mountSrc.includes(".livemd_seed_ok"));
+  assert.ok(mountSrc.includes("/tmp/livemd_hex_home"));
+  assert.ok(mountSrc.includes("/dev/urandom"));
+  assert.ok(mountSrc.includes("[ -L /data ]") && mountSrc.includes("[ -L /home/user ]") && mountSrc.includes("[ -L /mnt/local ]"));
+  assert.ok(appSrc.includes("chown -hR"));
+  assert.equal(appSrc.includes("chown -R"), false, "app.js must never use bare chown -R without -h");
+
+  // Monotonic trust store integration and ephemeral disks when storage is locked
+  assert.ok(appSrc.includes("createTrustStore("));
+  assert.ok(appSrc.includes("trustStore.markUntrustedImport("));
+  assert.ok(appSrc.includes("trustStore.canUsePersistentStorage()"));
+  const kernelOptsSrc = extractFunctionSource(appSrc, "function buildKernelOptions(");
+  assert.ok(kernelOptsSrc.includes("trustStore.canUsePersistentStorage()"));
+  assert.ok(kernelOptsSrc.includes('backend: "idb"'));
+
+  // #key= fragment stripping in same-origin guest mode
+  const guestSrc = extractFunctionSource(appSrc, "function startAsP2pGuest(");
+  assert.ok(guestSrc.includes("history.replaceState"));
+
+  // Gist API fetch uses redirect: "error"
+  const resolveSrc = extractFunctionSource(appSrc, "async function resolveExternalNotebookSource(");
+  assert.ok(resolveSrc.includes('redirect: "error"'));
+
+  // OPFS quota pressure helpers wired
+  assert.ok(appSrc.includes("checkOpfsQuotaPressure"));
+  assert.ok(appSrc.includes("scheduleIdleQuotaSweep"));
+
+  // UI hotpaths: rAF-batched logBoot with DocumentFragment, terminal scrollback cap and cols/rows dedup
+  assert.ok(appSrc.includes("createDocumentFragment"));
+  assert.ok(appSrc.includes("flushBootLog"));
+  assert.ok(appSrc.includes("scrollback: 2000"));
+  assert.ok(appSrc.includes("lastCols"));
+  assert.ok(appSrc.includes("lastRows"));
+  assert.ok(appSrc.includes("scheduleFitActiveTerminal"));
+
+  // Lazy-loaded heavy secondary modules
+  for (const modPath of [
+    "/ai_assistant.js",
+    "/export_import.js",
+    "/qr_svg.js",
+    "/browser_fs.js",
+    "/collab/p2p_host.js",
+    "/collab/p2p_guest.js",
+  ]) {
+    assert.ok(appSrc.includes(`import("${modPath}")`), `Expected lazy dynamic import for ${modPath}`);
+  }
 });

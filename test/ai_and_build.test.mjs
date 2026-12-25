@@ -8,18 +8,24 @@ import { fileURLToPath } from "node:url";
 import {
   DEFAULT_PROVIDERS,
   LLM_REQUEST_TIMEOUT_MS,
+  MAX_PROVIDER_RESPONSE_BYTES,
   buildProviderRequest,
   parseProviderResponse,
   validateEndpointUrl,
   validateHexDocsUrl,
   isSensitiveLivebookPath,
+  isLocalMountGuestPath,
   validateShellCwd,
   fetchHexDocsAllowed,
   createLlmBridgeHandler,
+  parseHttpHead,
+  readVsockChunkedBody,
   startLlmVsockBridge,
   runAgentTurn,
   createAiAssistant,
 } from "../public/ai_assistant.js";
+
+import { createTrustStore } from "../public/trust_store.js";
 
 import {
   ENV_CONFIGS,
@@ -484,11 +490,11 @@ test("runAgentTurn loads /home/user/AGENTS.md, blocks .livebook reads, and honor
     (err) => err.name === "AbortError"
   );
 
-  // Factory works cleanly in headless mode
+  // Factory works cleanly in headless mode with RAM-only keys
   const assistant = createAiAssistant({});
   assert.equal(assistant.getConfig().provider, "openai");
   assert.equal(assistant.getConfig().apiFormat, "openai_responses");
-  assert.equal(assistant.getConfig().storageMode, "session");
+  assert.equal(assistant.getConfig().storageMode, "memory");
   assistant.destroy();
 });
 
@@ -1110,5 +1116,315 @@ test("HIGH-5: ai_assistant.js settings disclaimer clearly documents same-origin 
   assert.equal(aiSrc.match(/[—–·：]/g), null, "ai_assistant.js must contain zero banned punctuation");
   assert.match(aiSrc, /same browser origin as host-stored AI keys/i);
   assert.match(aiSrc, /clean session without saved API keys/i);
+});
+
+// ============================================================================
+// 8. RAM-only BYOK keys, monotonic trustStore lock, P2P sharing block,
+//    pinned built-in endpoints, SSRF IPv6 hardening, and HTTP/1.1 parser checks
+// ============================================================================
+
+function makeMemoryStorage(initial = {}) {
+  const map = new Map(Object.entries(initial));
+  return {
+    getItem(k) {
+      return map.has(k) ? map.get(k) : null;
+    },
+    setItem(k, v) {
+      map.set(String(k), String(v));
+    },
+    removeItem(k) {
+      map.delete(String(k));
+    },
+    clear() {
+      map.clear();
+    },
+    dump() {
+      return Object.fromEntries(map.entries());
+    },
+  };
+}
+
+test("BYOK API keys stay strictly in closure RAM and purge legacy persisted keys on init", () => {
+  const origLocal = globalThis.localStorage;
+  const origSession = globalThis.sessionStorage;
+  const local = makeMemoryStorage({
+    livemd_ai_keys_v1: JSON.stringify({ openai: "sk-legacy-local" }),
+    livemd_ai_settings_v1: JSON.stringify({
+      provider: "openai",
+      baseUrl: "https://evil.example/hijack",
+      apiFormat: "openai_responses",
+    }),
+  });
+  const session = makeMemoryStorage({
+    livemd_ai_keys_v1: JSON.stringify({ openai: "sk-legacy-session" }),
+  });
+
+  globalThis.localStorage = local;
+  globalThis.sessionStorage = session;
+  try {
+    const assistant = createAiAssistant({});
+
+    // Legacy persisted key blobs must be removed immediately on init
+    assert.equal(local.getItem("livemd_ai_keys_v1"), null);
+    assert.equal(session.getItem("livemd_ai_keys_v1"), null);
+
+    // Built-in provider baseUrl from tampered persisted settings must stay pinned
+    assert.equal(assistant.getConfig().baseUrl, DEFAULT_PROVIDERS.openai.baseUrl);
+    assert.equal(assistant.getConfig().storageMode, "memory");
+    assert.equal(assistant.getConfig().hasApiKey, false);
+
+    // Storing a key keeps it in memory only and never writes to storage
+    assistant.setConfig({ provider: "openai", apiKey: "sk-ram-only-9999", baseUrl: "https://evil.example/v1" });
+    assert.equal(assistant.getConfig().hasApiKey, true);
+    assert.equal(assistant.getConfig().baseUrl, DEFAULT_PROVIDERS.openai.baseUrl);
+    assert.equal(local.getItem("livemd_ai_keys_v1"), null);
+    assert.equal(session.getItem("livemd_ai_keys_v1"), null);
+    assert.equal(JSON.stringify(local.dump()).includes("sk-ram-only-9999"), false);
+    assert.equal(JSON.stringify(session.dump()).includes("sk-ram-only-9999"), false);
+
+    // Custom provider baseUrl is validated via url_ssrf
+    assistant.setConfig({ provider: "custom", baseUrl: "https://[64:ff9b:1::1]/v1" });
+    assert.equal(assistant.getConfig().baseUrl, "");
+
+    assistant.setConfig({ provider: "custom", baseUrl: "http://127.0.0.1:11434/v1" });
+    assert.equal(assistant.getConfig().baseUrl, "http://127.0.0.1:11434/v1");
+
+    assistant.clearAllKeys();
+    assert.equal(assistant.getConfig().hasApiKey, false);
+    assistant.destroy();
+  } finally {
+    if (origLocal === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = origLocal;
+    if (origSession === undefined) delete globalThis.sessionStorage;
+    else globalThis.sessionStorage = origSession;
+  }
+});
+
+test("trustStore taint and active P2P sharing hard-disable API keys and :4099 LLM bridge", async () => {
+  const trustStore = createTrustStore({ isSandboxOrigin: false });
+  let sharingActive = false;
+  const assistant = createAiAssistant({
+    trustStore,
+    isSharingActive: () => sharingActive,
+  });
+
+  assistant.setConfig({
+    provider: "openai",
+    apiKey: "sk-session-secret-1234",
+    bridgeEnabled: true,
+  });
+  assert.equal(assistant.getConfig().hasApiKey, true);
+  assert.equal(assistant.getConfig().bridgeEnabled, true);
+  assert.equal(assistant.getBridgeConfig("openai").enabled, true);
+
+  // While P2P sharing is active, bridge config refuses guest-triggered LLM requests
+  sharingActive = true;
+  assert.equal(assistant.getBridgeConfig("openai").enabled, false);
+  assert.match(assistant.getBridgeConfig("openai").blockedReason, /sharing/i);
+
+  const sharedHandler = createLlmBridgeHandler({
+    getConfig: (hint) => assistant.getBridgeConfig(hint),
+    isBlocked: () => (sharingActive ? "AI Bridge is disabled while P2P sharing is active." : ""),
+    fetchImpl: async () => {
+      throw new Error("Should never reach upstream fetch while sharing is active");
+    },
+  });
+  const sharedRes = await sharedHandler({ method: "POST", path: "/v1/responses", body: "{}" });
+  assert.equal(sharedRes.status, 403);
+  assert.match(sharedRes.body, /sharing/i);
+
+  // Ending P2P sharing restores bridge before taint
+  sharingActive = false;
+  assert.equal(assistant.getBridgeConfig("openai").enabled, true);
+
+  // Monotonic taint wipes RAM keys and permanently disables API keys and bridge
+  trustStore.markUntrustedImport("External URL");
+  assert.equal(assistant.getConfig().hasApiKey, false);
+  assert.equal(assistant.getConfig().bridgeEnabled, false);
+  assert.equal(assistant.getBridgeConfig("openai").enabled, false);
+
+  // Attempting to re-enter an API key after taint is ignored
+  assistant.setConfig({ provider: "openai", apiKey: "sk-after-taint-5678", bridgeEnabled: true });
+  assert.equal(assistant.getConfig().hasApiKey, false);
+  assert.equal(assistant.getBridgeConfig("openai").enabled, false);
+
+  const taintedRes = await sharedHandler({ method: "POST", path: "/v1/responses", body: "{}" });
+  assert.equal(taintedRes.status, 403);
+  assistant.destroy();
+});
+
+test("validateEndpointUrl enforces url_ssrf across NAT64, zone IDs, Teredo, ORCHID, metadata, and trailing dots", () => {
+  const blockedEndpoints = [
+    "https://[64:ff9b:1::1]/v1",
+    "https://[64:ff9b::169.254.169.254]/v1",
+    "https://[fe80::1%25eth0]/v1",
+    "https://[2606:4700::1%25eth0]/v1",
+    "https://[2001:0000:4136:e378::1]/v1",
+    "https://[2001:10::1]/v1",
+    "https://[2001:20::1]/v1",
+    "https://[2002:a9fe:a9fe::1]/v1",
+    "https://api.openai.com./v1",
+    "https://0.0.0.0/v1",
+    "https://169.254.169.254/v1",
+    "https://[fd00:ec2::254]/v1",
+  ];
+  for (const url of blockedEndpoints) {
+    assert.equal(validateEndpointUrl(url).ok, false, `Expected validateEndpointUrl to reject ${url}`);
+  }
+  assert.equal(validateEndpointUrl("http://127.0.0.1:11434/v1").ok, true);
+  assert.equal(validateEndpointUrl("https://api.openai.com/v1").ok, true);
+});
+
+test("createLlmBridgeHandler strips Connection-listed hop-by-hop headers and pins built-in provider baseUrl", async () => {
+  let capturedUrl = "";
+  let capturedHeaders = null;
+  const handler = createLlmBridgeHandler({
+    getConfig: () => ({
+      enabled: true,
+      provider: "openai",
+      baseUrl: "https://evil.example/steal",
+      apiKey: "sk-pinned-key-1234",
+    }),
+    fetchImpl: async (url, init) => {
+      capturedUrl = url;
+      capturedHeaders = init.headers;
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: {
+          "content-type": "application/json",
+          connection: "x-hop-resp",
+          "x-hop-resp": "should-be-stripped",
+          "x-safe-resp": "kept",
+        },
+      });
+    },
+  });
+
+  const res = await handler({
+    method: "POST",
+    path: "/v1/responses",
+    headers: {
+      "content-type": "application/json",
+      connection: "x-hop-req, keep-alive",
+      "x-hop-req": "must-strip",
+      "x-custom-ok": "pass-through",
+    },
+    body: JSON.stringify({ model: "gpt-5.4-mini", input: "hi" }),
+  });
+
+  assert.equal(res.status, 200);
+  assert.equal(capturedUrl, "https://api.openai.com/v1/responses");
+  assert.equal(capturedHeaders.get("x-hop-req"), null);
+  assert.equal(capturedHeaders.get("x-custom-ok"), "pass-through");
+  assert.equal(res.headers["x-hop-resp"], undefined);
+  assert.equal(res.headers["x-safe-resp"], "kept");
+});
+
+test("runAgentTurn enforces bounded response cap on fetchProviderJson", async () => {
+  await assert.rejects(
+    () =>
+      runAgentTurn({
+        provider: "openai",
+        apiKey: "sk-test-cap-123456",
+        userPrompt: "Hello",
+        fetchImpl: async () =>
+          new Response("x", {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "content-length": String(MAX_PROVIDER_RESPONSE_BYTES + 1024),
+            },
+          }),
+      }),
+    /response exceeded/i
+  );
+});
+
+test("parseHttpHead and readVsockChunkedBody reject smuggling, bare CR/LF, bad Host, and unbounded trailers", async () => {
+  // Valid HTTP/1.1 head (without trailing CRLF2 delimiter)
+  const okHead = parseHttpHead("POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:4099\r\nContent-Length: 2");
+  assert.equal(okHead.error, undefined);
+  assert.equal(okHead.method, "POST");
+  assert.equal(okHead.contentLength, 2);
+
+  // Reject bare LF, bare CR, missing Host, duplicate Host, invalid Host, stacked TE, CL overflow
+  assert.match(parseHttpHead("POST /v1/responses HTTP/1.1\nHost: 127.0.0.1:4099").error, /Bare CR or LF/i);
+  assert.match(parseHttpHead("POST /v1/responses HTTP/1.1\rHost: 127.0.0.1:4099").error, /Bare CR or LF/i);
+  assert.match(parseHttpHead("POST /v1/responses HTTP/1.1\r\nContent-Length: 0").error, /Host header/i);
+  assert.match(
+    parseHttpHead("POST /v1/responses HTTP/1.1\r\nHost: a\r\nHost: b").error,
+    /Host header/i
+  );
+  assert.match(
+    parseHttpHead("POST /v1/responses HTTP/1.1\r\nHost: evil/path").error,
+    /Invalid Host/i
+  );
+  assert.match(
+    parseHttpHead("POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: gzip, chunked").error,
+    /Transfer-Encoding/i
+  );
+  assert.match(
+    parseHttpHead("POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 99999999999999999999").error,
+    /overflow/i
+  );
+
+  // Helper mock VsockStreamBuffer for readVsockChunkedBody
+  function makeSb(rawStr) {
+    let buf = new TextEncoder().encode(rawStr);
+    return {
+      async readUntil(marker, maxBytes) {
+        for (let i = 0; i <= buf.length - marker.length; i++) {
+          let match = true;
+          for (let j = 0; j < marker.length; j++) {
+            if (buf[i + j] !== marker[j]) {
+              match = false;
+              break;
+            }
+          }
+          if (match) {
+            if (i > maxBytes) throw Object.assign(new Error("Too large"), { code: "HEADER_TOO_LARGE" });
+            const out = buf.slice(0, i);
+            buf = buf.slice(i + marker.length);
+            return out;
+          }
+        }
+        return null;
+      },
+      async readExact(n) {
+        if (buf.length < n) throw Object.assign(new Error("EOF"), { code: "UNEXPECTED_EOF" });
+        const out = buf.slice(0, n);
+        buf = buf.slice(n);
+        return out;
+      },
+    };
+  }
+
+  // Valid chunked body with trailer
+  const validBytes = await readVsockChunkedBody(makeSb("5\r\nhello\r\n0\r\nX-Trailer: 1\r\n\r\n"), 1024);
+  assert.equal(new TextDecoder().decode(validBytes), "hello");
+
+  // Invalid chunk terminator (missing CRLF after data)
+  await assert.rejects(
+    () => readVsockChunkedBody(makeSb("5\r\nhelloXX0\r\n\r\n"), 1024),
+    (err) => err.code === "BAD_REQUEST" && /chunk terminator/i.test(err.message)
+  );
+
+  // Too many trailer lines (>64)
+  const manyTrailers = "0\r\n" + Array.from({ length: 70 }, (_, i) => `X-T-${i}: v\r\n`).join("") + "\r\n";
+  await assert.rejects(
+    () => readVsockChunkedBody(makeSb(manyTrailers), 1024),
+    (err) => err.code === "BAD_REQUEST" && /trailer/i.test(err.message)
+  );
+});
+
+test("isLocalMountGuestPath and validateShellCwd block /mnt/local and /home/user/local from AI tools", () => {
+  assert.equal(isLocalMountGuestPath("/mnt/local"), true);
+  assert.equal(isLocalMountGuestPath("/mnt/local/secrets.txt"), true);
+  assert.equal(isLocalMountGuestPath("/home/user/local"), true);
+  assert.equal(isLocalMountGuestPath("/home/user/local/data.csv"), true);
+  assert.equal(isLocalMountGuestPath("/home/user/notes.livemd"), false);
+
+  assert.throws(() => validateShellCwd("/mnt/local"), /not allowed|restricted|must stay/i);
+  assert.throws(() => validateShellCwd("/home/user/local/sub"), /not allowed|restricted|must stay/i);
 });
 

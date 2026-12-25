@@ -1,13 +1,13 @@
 // ============================================================================
 // livemd.page Multi-Tab & P2P WebRTC Shared Service Worker
 //
-// Routing guarantees (Chrome, Safari/WebKit, Firefox):
-//   - Local Single-VM Multi-Tab:
+// Routing guarantees (Chrome, Safari/WebKit, Firefox)
+//   - Local Single-VM Multi-Tab
 //       ONE elected Host Tab registers via `livebook-bridge-register`.
 //       All normal /livebook/* traffic routes zero-hop to that Host Tab.
-//   - Remote P2P Guest Tabs (`?join=<room>#key=<secret>` or `/s/<room>#key=<secret>`):
+//   - Remote P2P Guest Tabs (`?join=<room>#key=<secret>` or `/s/<room>#key=<secret>`)
 //       Each Guest Tab gets a unique `p2pSid` and loads its iframe with
-//       `?__p2p=<p2pSid>`. sw.js identifies P2P requests via:
+//       `?__p2p=<p2pSid>`. sw.js identifies P2P requests via
 //         1. URL `?__p2p=<sid>` (stripped before forwarding to Livebook)
 //         2. `p2pFrameToSid` (by `event.clientId` / `event.resultingClientId`)
 //         3. `Referer` URL `?__p2p=<sid>` (Safari-safe fallback on subresources)
@@ -65,12 +65,14 @@ const SANDBOX_SAFE_SUBRESOURCE_MIMES = new Set([
 const SANDBOX_DOC_DESTINATIONS = new Set(["document", "iframe", "frame", "object", "embed"]);
 const REDIRECT_FOLLOW_STATUSES = new Set([301, 302, 303, 307, 308]);
 
+const SHIM_SOURCE_URL = "/bridge/ws_shim.js";
 let hostClientId = null;
 let hostWsToken = "";
 let bridgeTransport = "websocket"; // "websocket" | "longpoll"
-let shimSourceUrl = "/bridge/ws_shim.js";
 let opfsOwnerClientId = null;
 let lastPruneAt = 0;
+let cachedShimBytes = null;
+let cachedShimPromise = null;
 
 // Per-session P2P guest routing tables and host-owned iframe tracking
 const p2pSidToTab = new Map(); // p2pSid -> { clientId, transport, wsToken }
@@ -136,17 +138,6 @@ function validateWsProtocols(protocols) {
     out.push(p);
   }
   return out;
-}
-
-function isSafeSameOriginScriptPath(p) {
-  return (
-    typeof p === "string" &&
-    p.length > 0 &&
-    p.length <= 256 &&
-    p.startsWith("/") &&
-    !p.startsWith("//") &&
-    !/[\\\x00-\x1f\x7f]/.test(p)
-  );
 }
 
 function rejectWsPort(port, code, reason) {
@@ -226,6 +217,11 @@ function matchesStaticShellNormalized(rawPathname) {
     pathname === "/share_viewer.js" ||
     pathname === "/terms" ||
     pathname === "/terms.html" ||
+    pathname === "/privacy" ||
+    pathname === "/abuse" ||
+    pathname === "/.well-known/security.txt" ||
+    pathname === "/url_ssrf.js" ||
+    pathname === "/trust_store.js" ||
     pathname === "/s" ||
     pathname.startsWith("/s/") ||
     pathname === "/bridge" ||
@@ -709,7 +705,10 @@ function extractSessionIdFromPath(strippedPath) {
   return m2 ? m2[1] : "";
 }
 
-function sanitizeRedirectLocation(rawValue, { isP2p = false, p2pSid = "" } = {}) {
+function sanitizeRedirectLocation(
+  rawValue,
+  { isP2p = false, p2pSid = "", baseUrl = self.location.origin } = {}
+) {
   if (typeof rawValue !== "string") {
     return { ok: false, reason: "Invalid redirect location" };
   }
@@ -738,7 +737,7 @@ function sanitizeRedirectLocation(rawValue, { isP2p = false, p2pSid = "" } = {})
 
   let lu;
   try {
-    lu = new URL(candidate, self.location.origin);
+    lu = new URL(candidate, baseUrl || self.location.origin);
   } catch {
     return { ok: false, reason: "Invalid redirect location" };
   }
@@ -752,6 +751,17 @@ function sanitizeRedirectLocation(rawValue, { isP2p = false, p2pSid = "" } = {})
       return { ok: false, reason: "Cross-origin redirect blocked in P2P session" };
     }
     return { ok: true, location: lu.href };
+  }
+
+  const isRelativeCandidate =
+    !strippedLocalVmOrigin && !candidate.startsWith("/") && !/^https?:/i.test(candidate);
+  if (
+    isRelativeCandidate &&
+    hasDotDotSegment(candidate) &&
+    lu.pathname !== BASE_PATH &&
+    !lu.pathname.startsWith(BASE_PATH + "/")
+  ) {
+    return { ok: false, reason: "Path traversal redirect blocked" };
   }
 
   const info = inspectDecodedPath(lu.pathname);
@@ -792,7 +802,12 @@ function sanitizeRedirectLocation(rawValue, { isP2p = false, p2pSid = "" } = {})
   return { ok: true, location: finalPath + lu.search + lu.hash };
 }
 
-async function resolveP2pBySid(sid, resultingClientId = "", allowDiscover = true) {
+async function resolveP2pBySid(
+  sid,
+  resultingClientId = "",
+  allowDiscover = true,
+  isTopLevelDocNav = false
+) {
   if (!isP2pGuestOriginAllowed()) {
     return {
       client: null,
@@ -811,7 +826,7 @@ async function resolveP2pBySid(sid, resultingClientId = "", allowDiscover = true
   if (entry) {
     const client = await self.clients.get(entry.clientId);
     if (client && isEligibleShellClient(client)) {
-      if (resultingClientId && resultingClientId !== entry.clientId) {
+      if (!isTopLevelDocNav && resultingClientId && resultingClientId !== entry.clientId) {
         p2pFrameToSid.set(resultingClientId, sid);
       }
       const tok = entry.wsToken || "";
@@ -820,7 +835,7 @@ async function resolveP2pBySid(sid, resultingClientId = "", allowDiscover = true
         transport: entry.transport || "websocket",
         isP2p: true,
         p2pSid: sid,
-        wsToken: tok,
+        wsToken: isTopLevelDocNav ? "" : tok,
         registeredWsToken: tok,
       };
     }
@@ -847,6 +862,7 @@ async function resolveBridgeTarget({
   navNonceValid = false,
   isSandboxedPublicAsset = false,
   strippedOk = true,
+  isTopLevelDocNav = false,
 }) {
   // 1. Explicit ?__p2p=<sid> (from iframe URL or ws_shim.js)
   if (explicitSid) {
@@ -860,7 +876,7 @@ async function resolveBridgeTarget({
         registeredWsToken: "",
       };
     }
-    return resolveP2pBySid(explicitSid, resultingClientId);
+    return resolveP2pBySid(explicitSid, resultingClientId, true, isTopLevelDocNav);
   }
 
   // 2. Known P2P top tab or tracked child iframe (including nested Kino iframes)
@@ -873,12 +889,12 @@ async function resolveBridgeTarget({
     sid = p2pFrameToSid.get(resultingClientId);
   }
 
-  // 3. Safari/WebKit fallback: inspect Referer URL for ?__p2p=<sid>
+  // 3. Safari/WebKit fallback inspecting Referer URL for ?__p2p=<sid>
   if (!sid && referrer) {
     sid = extractP2pSidFromUrl(referrer);
   }
 
-  // 4. Sandboxed Kino iframe (opaque origin, no Referer): match /public/sessions/<sessionId>/...
+  // 4. Sandboxed Kino iframe (opaque origin, no Referer) matching /public/sessions/<sessionId>/...
   if (!sid && strippedPath) {
     const sessId = extractSessionIdFromPath(strippedPath);
     if (sessId && p2pSessionToSid.has(sessId)) {
@@ -887,17 +903,17 @@ async function resolveBridgeTarget({
   }
 
   if (sid) {
-    if (sourceClientId && !p2pTabToSid.has(sourceClientId)) {
+    if (!isTopLevelDocNav && sourceClientId && !p2pTabToSid.has(sourceClientId)) {
       p2pFrameToSid.set(sourceClientId, sid);
     }
-    return resolveP2pBySid(sid, resultingClientId);
+    return resolveP2pBySid(sid, resultingClientId, true, isTopLevelDocNav);
   }
 
-  // 5. Normal local VM Host Tab
+  // 5. Normal local VM Host Tab (never grant hostWsToken/navAuthorized to top-level /livebook/* docs)
   const host = await getHostClient();
   let tokenForCaller = "";
   let navAuthorized = false;
-  if (host && hostWsToken && !isSandboxedPublicAsset && strippedOk) {
+  if (!isTopLevelDocNav && host && hostWsToken && !isSandboxedPublicAsset && strippedOk) {
     let isAuthorizedWorkspaceFrame =
       sourceClientId === host.id ||
       hostOwnedFrames.has(sourceClientId) ||
@@ -1055,9 +1071,6 @@ self.addEventListener("message", (event) => {
     if (msg.transport === "websocket" || msg.transport === "longpoll") {
       bridgeTransport = msg.transport;
     }
-    if (isSafeSameOriginScriptPath(msg.shimSourceUrl)) {
-      shimSourceUrl = msg.shimSourceUrl;
-    }
     if (typeof msg.wsToken === "string" && SAFE_TOKEN_RE.test(msg.wsToken)) {
       if (hostWsToken && hostWsToken !== msg.wsToken) {
         pendingHostNavNonces.clear();
@@ -1130,9 +1143,6 @@ self.addEventListener("message", (event) => {
         transport: msg.transport === "longpoll" ? "longpoll" : "websocket",
         wsToken: nextToken,
       });
-      if (isSafeSameOriginScriptPath(msg.shimSourceUrl)) {
-        shimSourceUrl = msg.shimSourceUrl;
-      }
       schedulePrune(event);
     }
     if (event.ports && event.ports[0]) {
@@ -1460,7 +1470,7 @@ self.addEventListener("message", (event) => {
     return;
   }
 
-  // Zero-hop WebSocket tunnel: explicit p2pSid wins first, then clientId tracking, then local VM Host
+  // Zero-hop WebSocket tunnel (explicit p2pSid wins first, then clientId tracking, then local VM Host)
   if (msg.type === "livebook-ws-open") {
     const wsPort = event.ports && event.ports[0];
     if (!wsPort) return;
@@ -1612,10 +1622,17 @@ async function maybeGunzip(bytes, contentEncoding, maxOutputBytes = MAX_GUNZIP_O
   }
 }
 
+const HTML_WS = "[ \\t\\n\\f\\r]";
+const SAFE_OPEN_TAG_ATTRS = `(?:${HTML_WS}+[^\\x00-\\x20"'<>/=]+(?:=(?:"[^"<>]*"|'[^'<>]*'|[^\\x00-\\x20"'<>=\\x60/]+))?)*${HTML_WS}*`;
+const WS_SHIM_PREAMBLE_RE = new RegExp(
+  `^[\\uFEFF${HTML_WS.slice(1, -1)}]*(?:<!doctype(?:${HTML_WS}[^<>]*)?>${HTML_WS}*)?(?:<html${SAFE_OPEN_TAG_ATTRS}>${HTML_WS}*)?(<head${SAFE_OPEN_TAG_ATTRS}>)?`,
+  "i"
+);
+
 function injectShimIntoHtml(htmlBytes, transport, p2pSid = "", wsToken = "") {
   const dec = new TextDecoder();
   const enc = new TextEncoder();
-  let html = dec.decode(htmlBytes);
+  const html = dec.decode(htmlBytes);
   const safeTransport = transport === "longpoll" ? "longpoll" : "websocket";
   const sidAttr =
     p2pSid && SAFE_P2P_SID_RE.test(p2pSid)
@@ -1626,12 +1643,50 @@ function injectShimIntoHtml(htmlBytes, transport, p2pSid = "", wsToken = "") {
       ? ` data-ws-token="${wsToken}"`
       : "";
   const tag = `<script src="${SHIM_PATH}" data-base-path="${BASE_PATH}" data-transport="${safeTransport}"${sidAttr}${tokenAttr}></script>`;
-  if (/<head[^>]*>/i.test(html)) {
-    html = html.replace(/<head[^>]*>/i, (m) => `${m}\n    ${tag}`);
-  } else {
-    html = `${tag}\n${html}`;
+  const preambleMatch = WS_SHIM_PREAMBLE_RE.exec(html);
+  const preamble = preambleMatch ? preambleMatch[0] : "";
+  const matchedHead = Boolean(preambleMatch && preambleMatch[1]);
+  const rest = html.slice(preamble.length);
+  const patched = matchedHead
+    ? `${preamble}\n    ${tag}${rest}`
+    : `${preamble}${tag}\n${rest}`;
+  return enc.encode(patched);
+}
+
+function appendVaryHeader(headers, value) {
+  const existing = headers.get("Vary");
+  if (!existing) {
+    headers.set("Vary", value);
+    return;
   }
-  return enc.encode(html);
+  const tokens = existing
+    .split(",")
+    .map((part) => part.trim().toLowerCase())
+    .filter(Boolean);
+  if (!tokens.includes(value.toLowerCase())) {
+    headers.set("Vary", `${existing}, ${value}`);
+  }
+}
+
+async function getCachedShimBytes() {
+  if (cachedShimBytes) return cachedShimBytes;
+  if (!cachedShimPromise) {
+    cachedShimPromise = fetch(SHIM_SOURCE_URL)
+      .then(async (r) => {
+        if (!r.ok) {
+          const err = new Error(`Failed to fetch ws_shim.js (${r.status})`);
+          err.status = r.status;
+          throw err;
+        }
+        const buf = await r.arrayBuffer();
+        cachedShimBytes = new Uint8Array(buf);
+        return cachedShimBytes;
+      })
+      .finally(() => {
+        cachedShimPromise = null;
+      });
+  }
+  return cachedShimPromise;
 }
 
 async function readBoundedRequestBody(request) {
@@ -1711,18 +1766,30 @@ async function handleLivebookFetch(event, request, url) {
     request.mode === "navigate" && navNonce ? consumeHostNavNonce(navNonce) : false;
 
   if (url.pathname === SHIM_PATH) {
-    const r = await fetch(shimSourceUrl, { cache: "no-store" });
-    const body = await r.arrayBuffer();
-    return new Response(body, {
-      status: r.status,
-      headers: {
-        "Content-Type": "application/javascript; charset=utf-8",
-        "Cache-Control": "no-store",
-        "X-Content-Type-Options": "nosniff",
-        "Cross-Origin-Embedder-Policy": "require-corp",
-        "Cross-Origin-Resource-Policy": "same-origin",
-      },
-    });
+    try {
+      const body = await getCachedShimBytes();
+      return new Response(body, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/javascript; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+          "Cross-Origin-Embedder-Policy": "require-corp",
+          "Cross-Origin-Resource-Policy": "same-origin",
+        },
+      });
+    } catch (err) {
+      return new Response("Livebook shim unavailable", {
+        status: err?.status && err.status >= 400 ? err.status : 502,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+          "Cross-Origin-Embedder-Policy": "require-corp",
+          "Cross-Origin-Resource-Policy": "same-origin",
+        },
+      });
+    }
   }
 
   const rawStripped = url.pathname.slice(BASE_PATH.length) || "/";
@@ -1749,6 +1816,28 @@ async function handleLivebookFetch(event, request, url) {
     isSandboxedPublicAsset,
   } = classifySandboxedLivebookPath(rawStripped, strippedInfo);
 
+  const rawReqOrigin = request.headers.get("origin");
+  const reqOrigin = rawReqOrigin !== null ? rawReqOrigin.trim() : "";
+  const isOpaqueNullOrigin = reqOrigin === "null";
+  const isSameOriginHeader = reqOrigin === self.location.origin;
+  const isCrossOriginNonNull = Boolean(reqOrigin) && !isOpaqueNullOrigin && !isSameOriginHeader;
+
+  if (isSandboxedPublicAsset && isCrossOriginNonNull) {
+    if (event.resultingClientId) hostOwnedFrames.delete(event.resultingClientId);
+    return new Response("Forbidden (cross-origin request to sandboxed asset blocked)", {
+      status: 403,
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "X-Content-Type-Options": "nosniff",
+        "Cross-Origin-Embedder-Policy": "require-corp",
+        "Cross-Origin-Resource-Policy": "same-origin",
+      },
+    });
+  }
+
+  const isTopLevelDocNav =
+    request.mode === "navigate" && request.destination === "document";
+
   let { client, transport, isP2p, p2pSid, wsToken, navAuthorized } = await resolveBridgeTarget({
     explicitSid,
     referrer: request.referrer || "",
@@ -1759,12 +1848,14 @@ async function handleLivebookFetch(event, request, url) {
     navNonceValid: consumedNavNonceValid,
     isSandboxedPublicAsset,
     strippedOk: strippedInfo.ok,
+    isTopLevelDocNav,
   });
 
   // Sandboxed Kino iframes (/livebook/iframe/v6.html and /livebook/public/sessions/*) have opaque
   // origin and omit Referer. Only route /public/sessions/<id>/* to a P2P tab when p2pSessionToSid
   // already maps <id> (resolved above); static /iframe/* may fall back to an active P2P bridge.
-  if (!client && !explicitSid && isSandboxedPublicAsset) {
+  // Never fall back to getHostClient(false) when a cross-origin non-null Origin header is present.
+  if (!client && !explicitSid && isSandboxedPublicAsset && !isCrossOriginNonNull) {
     client = await getHostClient(false);
     if (!client && !isPublicSessionAsset && isP2pGuestOriginAllowed()) {
       for (const [sid, entry] of p2pSidToTab.entries()) {
@@ -1848,9 +1939,9 @@ async function handleLivebookFetch(event, request, url) {
         resolve(ev.data);
       };
 
-      const bodyCopy = bodyBuf && bodyBuf.byteLength > 0 ? bodyBuf.slice(0) : null;
+      const bodyPayload = bodyBuf && bodyBuf.byteLength > 0 ? bodyBuf : null;
       const transfer = [mc.port2];
-      if (bodyCopy) transfer.push(bodyCopy);
+      if (bodyPayload) transfer.push(bodyPayload);
 
       try {
         targetClient.postMessage(
@@ -1859,7 +1950,7 @@ async function handleLivebookFetch(event, request, url) {
             method: request.method,
             path: strippedPath,
             headers: reqHeaders,
-            body: bodyCopy,
+            body: bodyPayload,
           },
           transfer
         );
@@ -1914,15 +2005,12 @@ async function handleLivebookFetch(event, request, url) {
         : "Livebook is not responding";
 
     const bodyText = isP2p
-      ? "The host browser's Livebook server did not respond. Ask the host to check their tab, or retry in a moment."
+      ? "The host browser Livebook server did not respond. Ask the host to check their tab, or retry in a moment."
       : isOtherTabHost
-        ? "Another open livemd.page tab (in another window or tab group) is currently running the shared VM, and its Livebook server did not respond. Close that other tab or take over here to start a fresh VM."
-        : "The local Livebook server inside the browser VM could not be reached. It may still be starting or restarting. If you have another livemd.page tab open in another window or tab group, closing the older tab can also help.";
+        ? "Another open livemd.page tab is currently running the shared VM, and its Livebook server did not respond. Close that other tab or open Settings in the top bar and select Take Over Here."
+        : "The local Livebook server inside the browser VM could not be reached. It may still be starting or restarting. If you have another livemd.page tab open, closing the older tab can also help.";
 
-    const takeoverBtn =
-      !isP2p && isOtherTabHost
-        ? `<button type="button" id="btn-takeover" style="padding:8px 14px;border-radius:8px;border:none;background:#4f46e5;color:#fff;font-size:13px;font-weight:500;cursor:pointer;">Take Over VM Here</button>`
-        : "";
+    const retryHref = `${url.pathname}${url.search}`;
 
     const html =
       `<!doctype html><meta charset="utf-8"><title>${esc(title)}</title>` +
@@ -1931,19 +2019,20 @@ async function handleLivebookFetch(event, request, url) {
       `<h2 style="margin:0 0 10px;font-size:17px;font-weight:600;">${esc(title)}</h2>` +
       `<p style="margin:0 0 18px;font-size:13.5px;line-height:1.55;color:#475569;">${esc(bodyText)}</p>` +
       `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;">` +
-      takeoverBtn +
-      `<button type="button" onclick="location.reload()" style="padding:8px 14px;border-radius:8px;border:1px solid #cbd5e1;background:#fff;color:#0f172a;font-size:13px;font-weight:500;cursor:pointer;">Retry</button>` +
+      `<a href="${esc(retryHref)}" style="display:inline-block;padding:8px 14px;border-radius:8px;border:1px solid #cbd5e1;background:#fff;color:#0f172a;text-decoration:none;font-size:13px;font-weight:500;">Retry</a>` +
       `</div>` +
       `<details style="font-size:12px;color:#64748b;"><summary style="cursor:pointer;">Technical details</summary>` +
       `<pre style="margin:8px 0 0;padding:10px;border-radius:8px;background:#f1f5f9;color:#334155;overflow:auto;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;">${esc(errText)}</pre>` +
       `</details></div>` +
-      `<script>var b=document.getElementById("btn-takeover");if(b){b.onclick=function(){b.disabled=true;b.textContent="Requesting...";window.parent.postMessage({type:"livemd-takeover-request"},location.origin);};}</script>` +
       `</body>`;
 
     return new Response(html, {
       status: 502,
       headers: {
         "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'self'; form-action 'none'",
         "Cross-Origin-Embedder-Policy": "require-corp",
         "Cross-Origin-Resource-Policy": "same-origin",
       },
@@ -1955,8 +2044,10 @@ async function handleLivebookFetch(event, request, url) {
   let contentType = "";
   let contentEncoding = "";
   for (const [k, v] of reply.headers || []) {
-    const lk = k.toLowerCase();
+    const rawName = String(k || "").trim();
+    const lk = rawName.toLowerCase();
     if (
+      !lk ||
       lk === "set-cookie" ||
       lk === "transfer-encoding" ||
       lk === "connection" ||
@@ -1964,6 +2055,8 @@ async function handleLivebookFetch(event, request, url) {
       lk === "x-frame-options" ||
       lk === "refresh" ||
       lk === "x-content-type-options" ||
+      lk === "access-control-allow-origin" ||
+      lk === "access-control-allow-credentials" ||
       (isSandboxedPublicAsset && lk === "content-security-policy")
     ) {
       continue;
@@ -1982,7 +2075,11 @@ async function handleLivebookFetch(event, request, url) {
     }
     if (lk === "content-encoding") contentEncoding = v;
     if (lk === "location") {
-      const checked = sanitizeRedirectLocation(v, { isP2p, p2pSid });
+      const checked = sanitizeRedirectLocation(v, {
+        isP2p,
+        p2pSid,
+        baseUrl: request.url,
+      });
       if (!checked.ok) {
         if (event.resultingClientId) hostOwnedFrames.delete(event.resultingClientId);
         return new Response(`Forbidden (${checked.reason})`, {
@@ -1999,6 +2096,7 @@ async function handleLivebookFetch(event, request, url) {
       if (
         REDIRECT_FOLLOW_STATUSES.has(status) &&
         !isP2p &&
+        !isTopLevelDocNav &&
         navAuthorized &&
         request.mode === "navigate" &&
         nextLoc.startsWith(BASE_PATH + "/")
@@ -2014,7 +2112,7 @@ async function handleLivebookFetch(event, request, url) {
       continue;
     }
     try {
-      outHeaders.append(k, v);
+      outHeaders.append(rawName, v);
     } catch {}
   }
 
@@ -2028,10 +2126,12 @@ async function handleLivebookFetch(event, request, url) {
   const isDocLikeRequest =
     request.mode === "navigate" || SANDBOX_DOC_DESTINATIONS.has(request.destination || "");
   if (isSandboxedPublicAsset) {
-    // Sandboxed Kino iframes run with opaque cross-origin ("null") and import /public/sessions/* modules
+    // Sandboxed Kino iframes run with opaque origin ("null") and import /public/sessions/* modules.
+    // Cross-origin non-null Origin requests were already rejected with 403 above.
     outHeaders.set("Cross-Origin-Resource-Policy", "cross-origin");
-    if (!outHeaders.has("Access-Control-Allow-Origin")) {
-      outHeaders.set("Access-Control-Allow-Origin", "*");
+    appendVaryHeader(outHeaders, "Origin");
+    if (isOpaqueNullOrigin) {
+      outHeaders.set("Access-Control-Allow-Origin", "null");
     }
     if (
       isDocLikeRequest ||
@@ -2046,10 +2146,11 @@ async function handleLivebookFetch(event, request, url) {
   }
 
   // Register resultingClientId in hostOwnedFrames ONLY after confirming a 2xx response
-  // on a verified, non-sandboxed workspace path (never on 3xx redirects or /public/*, /iframe/*).
+  // on a verified, non-sandboxed nested workspace path (never on top-level docs, 3xx, /public/*, or /iframe/*).
   if (event.resultingClientId) {
     if (
       !isP2p &&
+      !isTopLevelDocNav &&
       navAuthorized &&
       !isSandboxedPublicAsset &&
       status >= 200 &&
@@ -2079,7 +2180,8 @@ async function handleLivebookFetch(event, request, url) {
     !strippedInfo.hasTraversal &&
     status >= 200 &&
     status < 300 &&
-    effectiveMime === "text/html"
+    effectiveMime === "text/html" &&
+    !outHeaders.has("content-encoding")
   ) {
     bodyBytes = injectShimIntoHtml(bodyBytes, transport, isP2p ? p2pSid : "", wsToken);
     outHeaders.set("Content-Length", String(bodyBytes.byteLength));
@@ -2102,11 +2204,7 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
 
   const isNestedNav =
-    event.request.mode === "navigate" &&
-    (event.request.destination === "iframe" ||
-      event.request.destination === "frame" ||
-      event.request.destination === "object" ||
-      event.request.destination === "embed");
+    event.request.mode === "navigate" && event.request.destination !== "document";
   if (isNestedNav && !isAllowedNestedNavPath(url.pathname)) {
     event.respondWith(
       new Response("Forbidden (only /livebook paths may load in a nested frame)", {
