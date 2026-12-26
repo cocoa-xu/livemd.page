@@ -8,7 +8,7 @@
 //   - 3-tier preboot snapshot pipeline (Warm OPFS -> Native Stream -> zstd Worker)
 //   - Preboot entropy and Livebook secret_key_base rotation before mount
 //   - Symlink-contained atomic POSIX sh file ops and external import gate
-//   - Hardened P2P WebRTC sharing, PG 17, and local mounts
+//   - Hardened P2P WebRTC sharing, PostgreSQL 17/18/19, and local mounts
 // ============================================================================
 import { checkSupport, createKernel, encodeSnapshot, resetDataDisk } from "/unkernel/dist/web.mjs";
 import { RUNTIME_CONFIG } from "/config.js";
@@ -18,6 +18,9 @@ import {
   queryBridgeHost,
 } from "/bridge/livebook_bridge.js";
 import {
+  DEFAULT_PG_MAJOR,
+  PG_MAJOR_CONFIG,
+  SUPPORTED_PG_MAJORS,
   buildFallbackManifest,
   clearVmSession,
   consumeFreshBootOnce,
@@ -27,10 +30,14 @@ import {
   fetchImageManifest,
   fetchPrebootSnapshotBytes,
   formatRelativeAge,
+  getManifestDefaultPgMajor,
+  getManifestPostgresSlots,
   getOrCreateNetMac,
   getPinnedManifest,
   loadUiState,
   loadVmSession,
+  normalizePgMajor,
+  parsePgMajor,
   randomizeNetMac,
   resolveNativePrebootUrl,
   saveUiState,
@@ -313,7 +320,7 @@ const EXEC_TIMEOUT_MS = 60_000;
 
 const WELCOME_LIVEMD = `# Welcome to livemd.page
 
-Everything here runs **100% locally in your browser** on WebAssembly aarch64 Linux (OTP 29, Elixir 1.20, Livebook 0.19, Kino, Pythonx 3.13, and opt-in PostgreSQL 17).
+Everything here runs **100% locally in your browser** on WebAssembly aarch64 Linux (OTP 29, Elixir 1.20, Livebook 0.19, Kino, Pythonx 3.13, and opt-in PostgreSQL 17/18/19).
 
 > Livebook is created and maintained by Dashbit. \`livemd.page\` is an independent community project running official Livebook inside your browser.
 
@@ -366,12 +373,15 @@ data = Pythonx.decode(result)
 Kino.DataTable.new(data["rows"], name: "Computed in Python #{data["python"]}")
 \`\`\`
 
-## 3. Install Extra Hex Packages or Enable PostgreSQL 17
+## 3. Install Extra Hex Packages or Enable PostgreSQL 17/18/19
 
 \`Mix.install\` works over the Wisp network proxy and Hex edge mirror, and downloaded packages stay cached in your persistent 4 GiB \`/data\` OPFS partition across reloads. Click **Open** in the top bar to load a GitHub/GitLab repository or raw \`.livemd\` link.
 `;
 
-const POSTGRES_KINODB_SNIPPET = `Mix.install([
+function buildPostgresKinoDbSnippet(pgMajor = DEFAULT_PG_MAJOR) {
+  const major = normalizePgMajor(pgMajor, DEFAULT_PG_MAJOR);
+  return `# Local PostgreSQL ${major} on 127.0.0.1:5432 (database livemd)
+Mix.install([
   {:kino_db, "~> 0.3"},
   {:postgrex, "~> 0.19"}
 ])
@@ -385,6 +395,7 @@ const POSTGRES_KINODB_SNIPPET = `Mix.install([
   )
 
 Postgrex.query!(conn, "SELECT version()", []).rows`;
+}
 
 const PERL_LIST_DIR_SCRIPT =
   'my $d = $ARGV[0]; opendir(my $dh, $d) or exit 2; ' +
@@ -593,6 +604,7 @@ let hostBridgeSeq = 0;
 let hostBridgeId = "";
 let lastSeenHostBridgeId = "";
 let activeVmHasPostgresSlot = false;
+let activeVmPostgresMajors = [];
 let opfsDataMounted = false;
 let pkgProxyHandle = null;
 let guestPkgRelayReady = false;
@@ -623,6 +635,17 @@ let selectedMountMode = "ro"; // "ro" | "rw"
 let pgRunning = false;
 let pgAvailable = false;
 let pgBusy = false;
+let pgAvailableMajors = [];
+let pgSelectedMajor = DEFAULT_PG_MAJOR;
+let pgRunningMajor = null;
+let pgServerVersion = "";
+let pgClusters = {
+  17: { exists: false, sizeBytes: 0 },
+  18: { exists: false, sizeBytes: 0 },
+  19: { exists: false, sizeBytes: 0 },
+};
+let pgUserSelectedMajor = false;
+let pgPendingSwitchTo = null;
 
 let transportDropdown = null;
 let shareAppDropdown = null;
@@ -1666,6 +1689,9 @@ function getHostRpcTimeoutMs(op, args = {}) {
   if (op === "importDriveTar" || op === "exportDriveTar") {
     return 600_000;
   }
+  if (op === "switchPostgresVersion") {
+    return 180_000;
+  }
   if (op === "importUrl" || op === "exec" || op === "startPostgres" || op === "readTree") {
     return 90_000;
   }
@@ -2445,75 +2471,340 @@ async function hostImportDriveTar(rawBytes) {
   return { ok: true };
 }
 
-// ---------- PostgreSQL 17 Opt-In Lazy EROFS Operations (P1-6) ----------
-const DETECT_POSTGRES_DEV_SH =
-  'PG_DEV=""\n' +
-  'for _d in wde wdd wdc; do\n' +
+// ---------- Multi-Version PostgreSQL (17/18/19) Opt-In Lazy EROFS Operations ----------
+const DETECT_POSTGRES_DEVS_SH =
+  'PG17_DEV=""; PG18_DEV=""; PG19_DEV=""\n' +
+  '_pg_ro_idx=0\n' +
+  'for _d in wdc wdd wde wdf wdg; do\n' +
   '  if [ -b "/dev/$_d" ] && [ "$(cat "/sys/block/$_d/ro" 2>/dev/null)" = "1" ]; then\n' +
-  '    PG_DEV="/dev/$_d"\n' +
-  '    break\n' +
+  '    _pg_ro_idx=$((_pg_ro_idx + 1))\n' +
+  '    if [ "$_pg_ro_idx" -eq 1 ]; then PG17_DEV="/dev/$_d"\n' +
+  '    elif [ "$_pg_ro_idx" -eq 2 ]; then PG18_DEV="/dev/$_d"\n' +
+  '    elif [ "$_pg_ro_idx" -eq 3 ]; then PG19_DEV="/dev/$_d"\n' +
+  '    fi\n' +
   '  fi\n' +
   'done\n';
 
+function buildPgSymlinkGuardSh(pgMajor) {
+  const major = normalizePgMajor(pgMajor, DEFAULT_PG_MAJOR);
+  const mountDir = PG_MAJOR_CONFIG[major].mountDir;
+  const majorDataRoot = `/data/databases/postgres/${major}`;
+  const pgData = PG_MAJOR_CONFIG[major].dataDir;
+  return (
+    `if [ -L "${mountDir}" ] || [ -L /data ] || [ -L /data/databases ] || [ -L /data/databases/postgres ] || [ -L "${majorDataRoot}" ] || [ -L "${pgData}" ] || [ -L /tmp/pg_run ] || [ -L /usr/lib/postgresql ] || [ -L /usr/share/postgresql ]; then\n` +
+    '  echo "Refusing symlinked PostgreSQL directory" >&2\n' +
+    '  exit 1\n' +
+    'fi\n' +
+    'if [ -L /opt/postgres ]; then\n' +
+    '  _pg_luid="$(stat -c \'%u\' /opt/postgres 2>/dev/null || echo 1)"\n' +
+    '  _pg_ltgt="$(readlink /opt/postgres 2>/dev/null || true)"\n' +
+    '  case "$_pg_luid:$_pg_ltgt" in\n' +
+    '    0:/opt/postgres-17|0:/opt/postgres-18|0:/opt/postgres-19) ;;\n' +
+    '    *) echo "Refusing untrusted /opt/postgres symlink" >&2; exit 1 ;;\n' +
+    '  esac\n' +
+    'fi\n' +
+    `if [ -n "$(find -P "${majorDataRoot}" /tmp/pg_run -type l 2>/dev/null | head -n 1)" ] || [ -n "$(find -P /data/databases/postgres -maxdepth 2 -type l 2>/dev/null | head -n 1)" ]; then\n` +
+    '  echo "Refusing symlinks inside PostgreSQL directory" >&2\n' +
+    '  exit 1\n' +
+    'fi\n'
+  );
+}
+
+function buildEnsurePgMountSh(pgMajor, { setActiveSymlink = true } = {}) {
+  const major = normalizePgMajor(pgMajor, DEFAULT_PG_MAJOR);
+  const mountDir = PG_MAJOR_CONFIG[major].mountDir;
+  const devVar = `$PG${major}_DEV`;
+  const activeSymlinkBlock = setActiveSymlink
+    ? '  if [ "$PG_RESOLVED_ROOT" != "/opt/postgres" ]; then\n' +
+      '    if [ -d /opt/postgres ] && [ ! -L /opt/postgres ]; then\n' +
+      '      if mountpoint -q /opt/postgres 2>/dev/null; then\n' +
+      '        umount /opt/postgres 2>/dev/null || true\n' +
+      '      fi\n' +
+      '      rmdir /opt/postgres 2>/dev/null || true\n' +
+      '    fi\n' +
+      '    if [ ! -e /opt/postgres ] || [ -L /opt/postgres ]; then\n' +
+      '      ln -sfn "$PG_RESOLVED_ROOT" /opt/postgres\n' +
+      '    else\n' +
+      '      echo "Could not update /opt/postgres symlink" >&2\n' +
+      '      exit 1\n' +
+      '    fi\n' +
+      '  fi\n'
+    : "";
+
+  return (
+    buildPgSymlinkGuardSh(major) +
+    DETECT_POSTGRES_DEVS_SH +
+    `PG_MOUNT="${mountDir}"\n` +
+    `PG_DEV="${devVar}"\n` +
+    'PG_RESOLVED_ROOT=""\n' +
+    `mkdir -p "$PG_MOUNT" "/data/databases/postgres/${major}"\n` +
+    `if [ ! -x "$PG_MOUNT/bin/pg-start" ] && [ ! -x "$PG_MOUNT/usr/lib/postgresql/${major}/bin/postgres" ]; then\n` +
+    '  if [ -n "$PG_DEV" ] && [ -b "$PG_DEV" ] && ! mountpoint -q "$PG_MOUNT" 2>/dev/null; then\n' +
+    '    mount -t erofs -o ro "$PG_DEV" "$PG_MOUNT"\n' +
+    '  fi\n' +
+    'fi\n' +
+    `if [ -x "$PG_MOUNT/bin/pg-start" ] || [ -x "$PG_MOUNT/usr/lib/postgresql/${major}/bin/postgres" ]; then\n` +
+    '  PG_RESOLVED_ROOT="$PG_MOUNT"\n' +
+    `elif [ -x "/opt/postgres/usr/lib/postgresql/${major}/bin/postgres" ]; then\n` +
+    '  PG_RESOLVED_ROOT="/opt/postgres"\n' +
+    `elif [ "${major}" = "17" ] && [ -x /opt/postgres/bin/pg-start ] && { [ ! -f /opt/postgres/PG_MAJOR ] || [ "$(tr -d \'[:space:]\' < /opt/postgres/PG_MAJOR 2>/dev/null)" = "17" ]; }; then\n` +
+    '  PG_RESOLVED_ROOT="/opt/postgres"\n' +
+    'fi\n' +
+    'if [ -n "$PG_RESOLVED_ROOT" ]; then\n' +
+    '  mkdir -p /usr/lib/postgresql /usr/share/postgresql\n' +
+    `  if [ -d "$PG_RESOLVED_ROOT/usr/lib/postgresql/${major}" ]; then\n` +
+    `    ln -sfn "$PG_RESOLVED_ROOT/usr/lib/postgresql/${major}" "/usr/lib/postgresql/${major}"\n` +
+    '  fi\n' +
+    `  if [ -d "$PG_RESOLVED_ROOT/usr/share/postgresql/${major}" ]; then\n` +
+    `    ln -sfn "$PG_RESOLVED_ROOT/usr/share/postgresql/${major}" "/usr/share/postgresql/${major}"\n` +
+    '  fi\n' +
+    activeSymlinkBlock +
+    'fi\n'
+  );
+}
+
+function buildPgStopMajorSh(pgMajor) {
+  const major = normalizePgMajor(pgMajor, DEFAULT_PG_MAJOR);
+  const mountDir = PG_MAJOR_CONFIG[major].mountDir;
+  const pgData = PG_MAJOR_CONFIG[major].dataDir;
+  return (
+    `_PG_STOP_DATA="${pgData}"\n` +
+    `_PG_STOP_ROOT="${mountDir}"\n` +
+    'if [ -x "$_PG_STOP_ROOT/bin/pg-stop" ]; then\n' +
+    '  "$_PG_STOP_ROOT/bin/pg-stop" "$_PG_STOP_DATA" || true\n' +
+    'elif [ -x "$_PG_STOP_ROOT/bin/pg_ctl" ] && [ -f "$_PG_STOP_DATA/postmaster.pid" ]; then\n' +
+    '  su -s /bin/sh postgres -c "PATH=$_PG_STOP_ROOT/bin:$PATH LD_LIBRARY_PATH=$_PG_STOP_ROOT/lib $_PG_STOP_ROOT/bin/pg_ctl -D \'$_PG_STOP_DATA\' -m fast -w -t 20 stop" 2>/dev/null || true\n' +
+    'elif [ -x /opt/postgres/bin/pg-stop ] && [ -f "$_PG_STOP_DATA/postmaster.pid" ]; then\n' +
+    '  /opt/postgres/bin/pg-stop "$_PG_STOP_DATA" || true\n' +
+    'elif [ -x /opt/postgres/bin/pg_ctl ] && [ -f "$_PG_STOP_DATA/postmaster.pid" ]; then\n' +
+    '  su -s /bin/sh postgres -c "PATH=/opt/postgres/bin:$PATH LD_LIBRARY_PATH=/opt/postgres/lib /opt/postgres/bin/pg_ctl -D \'$_PG_STOP_DATA\' -m fast -w -t 20 stop" 2>/dev/null || true\n' +
+    'fi\n'
+  );
+}
+
+function buildStopOtherPgMajorsSh(keepMajor) {
+  return SUPPORTED_PG_MAJORS.filter((m) => m !== keepMajor)
+    .map((m) => buildPgStopMajorSh(m))
+    .join("");
+}
+
+function parsePostgresStatusOutput(stdout, fallbackDefault = DEFAULT_PG_MAJOR) {
+  const out = String(stdout || "");
+  const pick = (k) => {
+    const m = new RegExp(`^${k}=(.*)$`, "m").exec(out);
+    return m ? m[1].trim() : "";
+  };
+
+  const availableMajors = Array.from(
+    new Set(
+      pick("PG_AVAIL_MAJORS")
+        .split(/\s+/)
+        .map((tok) => parsePgMajor(tok))
+        .filter((m) => m !== null)
+    )
+  ).sort((a, b) => a - b);
+
+  const clusters = {};
+  for (const major of SUPPORTED_PG_MAJORS) {
+    const raw = pick(`PG_CLUSTER_${major}`);
+    const [exStr, szStr] = raw ? raw.split(":") : ["0", "0"];
+    clusters[major] = {
+      exists: exStr === "1",
+      sizeBytes: Number(szStr) || 0,
+    };
+  }
+
+  const running = pick("PG_RUN") === "1";
+  const available = pick("PG_AVAIL") === "1" || availableMajors.length > 0;
+  const serverVersion = pick("PG_VERSION") || "";
+  const activeMajor = running ? parsePgMajor(pick("PG_ACTIVE_MAJOR")) : null;
+
+  let defaultMajor = activeMajor;
+  if (defaultMajor === null) {
+    if (
+      clusters[17]?.exists &&
+      !clusters[19]?.exists &&
+      !clusters[18]?.exists &&
+      (availableMajors.length === 0 || availableMajors.includes(17))
+    ) {
+      defaultMajor = 17;
+    } else if (availableMajors.includes(DEFAULT_PG_MAJOR)) {
+      defaultMajor = DEFAULT_PG_MAJOR;
+    } else if (availableMajors.length > 0) {
+      defaultMajor = availableMajors[availableMajors.length - 1];
+    } else {
+      defaultMajor = normalizePgMajor(fallbackDefault, DEFAULT_PG_MAJOR);
+    }
+  }
+
+  return {
+    available,
+    running,
+    availableMajors,
+    activeMajor,
+    defaultMajor,
+    serverVersion,
+    clusters,
+  };
+}
+
+function applyPostgresStatusToState(status, { preserveManualSelection = true } = {}) {
+  if (!status || typeof status !== "object") return;
+  if (typeof status.available === "boolean") pgAvailable = status.available;
+  if (typeof status.running === "boolean") pgRunning = status.running;
+  if (Array.isArray(status.availableMajors)) {
+    pgAvailableMajors = status.availableMajors
+      .map((m) => parsePgMajor(m))
+      .filter((m) => m !== null);
+  }
+  if (status.clusters && typeof status.clusters === "object") {
+    const nextClusters = {};
+    for (const major of SUPPORTED_PG_MAJORS) {
+      const entry = status.clusters[major] || status.clusters[String(major)];
+      nextClusters[major] = {
+        exists: Boolean(entry?.exists),
+        sizeBytes: Number(entry?.sizeBytes) || 0,
+      };
+    }
+    pgClusters = nextClusters;
+  }
+  if (typeof status.serverVersion === "string") {
+    pgServerVersion = status.serverVersion;
+  }
+  const active = parsePgMajor(status.activeMajor ?? status.pgMajor);
+  pgRunningMajor = pgRunning ? active ?? pgRunningMajor ?? pgSelectedMajor : null;
+
+  if (pgRunning && pgRunningMajor !== null) {
+    pgSelectedMajor = pgRunningMajor;
+    pgUserSelectedMajor = false;
+  } else if (!preserveManualSelection || !pgUserSelectedMajor) {
+    const def = parsePgMajor(status.defaultMajor);
+    if (def !== null) {
+      pgSelectedMajor = def;
+    } else if (pgAvailableMajors.length > 0 && !pgAvailableMajors.includes(pgSelectedMajor)) {
+      pgSelectedMajor = pgAvailableMajors[pgAvailableMajors.length - 1];
+    }
+  } else if (pgAvailableMajors.length > 0 && !pgAvailableMajors.includes(pgSelectedMajor)) {
+    pgSelectedMajor = pgAvailableMajors[pgAvailableMajors.length - 1];
+  }
+}
+
 async function hostPostgresStatus() {
-  if (!vm || !vmReady) return { available: false, running: false };
+  if (!vm || !vmReady) {
+    return {
+      available: false,
+      running: false,
+      availableMajors: [...pgAvailableMajors],
+      activeMajor: null,
+      defaultMajor: pgSelectedMajor,
+      serverVersion: "",
+      clusters: pgClusters,
+    };
+  }
   try {
     const r = await vm.exec(
       "sh",
       [
         "-c",
-        'AVAIL=0; RUN=0\n' +
-          DETECT_POSTGRES_DEV_SH +
-          'if [ -n "$PG_DEV" ] || [ -d /opt/postgres/bin ]; then AVAIL=1; fi\n' +
-          'if [ -x /opt/postgres/bin/pg_isready ] && /opt/postgres/bin/pg_isready -h 127.0.0.1 -p 5432 -q 2>/dev/null; then RUN=1\n' +
-          'elif pgrep -x postgres >/dev/null 2>&1; then RUN=1; fi\n' +
-          'echo "PG_STATUS $AVAIL $RUN"',
+        'PG_AVAIL=0; PG_AVAIL_MAJORS=""; PG_RUN=0; PG_BIN_DIR=""; PG_ACTIVE_MAJOR=""; PG_VERSION=""\n' +
+          DETECT_POSTGRES_DEVS_SH +
+          'if [ -n "$PG17_DEV" ] || [ -x /opt/postgres-17/bin/pg-start ] || [ -x /opt/postgres-17/usr/lib/postgresql/17/bin/postgres ] || [ -x /opt/postgres/usr/lib/postgresql/17/bin/postgres ] || { [ -x /opt/postgres/bin/pg-start ] && { [ ! -f /opt/postgres/PG_MAJOR ] || [ "$(tr -d \'[:space:]\' < /opt/postgres/PG_MAJOR 2>/dev/null)" = "17" ]; }; }; then\n' +
+          '  PG_AVAIL=1; PG_AVAIL_MAJORS="$PG_AVAIL_MAJORS 17"\n' +
+          'fi\n' +
+          'if [ -n "$PG18_DEV" ] || [ -x /opt/postgres-18/bin/pg-start ] || [ -x /opt/postgres-18/usr/lib/postgresql/18/bin/postgres ] || [ -x /opt/postgres/usr/lib/postgresql/18/bin/postgres ]; then\n' +
+          '  PG_AVAIL=1; PG_AVAIL_MAJORS="$PG_AVAIL_MAJORS 18"\n' +
+          'fi\n' +
+          'if [ -n "$PG19_DEV" ] || [ -x /opt/postgres-19/bin/pg-start ] || [ -x /opt/postgres-19/usr/lib/postgresql/19/bin/postgres ] || [ -x /opt/postgres/usr/lib/postgresql/19/bin/postgres ]; then\n' +
+          '  PG_AVAIL=1; PG_AVAIL_MAJORS="$PG_AVAIL_MAJORS 19"\n' +
+          'fi\n' +
+          'for _pdir in /opt/postgres/bin /opt/postgres-19/bin /opt/postgres-18/bin /opt/postgres-17/bin; do\n' +
+          '  if [ -x "$_pdir/pg_isready" ] && "$_pdir/pg_isready" -h 127.0.0.1 -p 5432 -q 2>/dev/null; then\n' +
+          '    PG_RUN=1; PG_BIN_DIR="$_pdir"; break\n' +
+          '  fi\n' +
+          'done\n' +
+          'if [ "$PG_RUN" = "0" ] && pgrep -x postgres >/dev/null 2>&1; then PG_RUN=1; fi\n' +
+          'if [ "$PG_RUN" = "1" ] && [ -n "$PG_BIN_DIR" ] && [ -x "$PG_BIN_DIR/psql" ]; then\n' +
+          '  _raw_ver="$("$PG_BIN_DIR/psql" -h 127.0.0.1 -p 5432 -U postgres -d postgres -tAc "SHOW server_version;" 2>/dev/null | head -n 1)"\n' +
+          '  PG_VERSION="$(printf \'%s\' "$_raw_ver" | awk \'{print $1}\' | tr -d \'[:space:]\')"\n' +
+          '  PG_ACTIVE_MAJOR="$(printf \'%s\' "$PG_VERSION" | sed \'s/\\..*$//\' | tr -cd \'0-9\')"\n' +
+          'fi\n' +
+          'if [ "$PG_RUN" = "1" ] && [ -z "$PG_ACTIVE_MAJOR" ]; then\n' +
+          '  if [ -f /opt/postgres/PG_MAJOR ]; then\n' +
+          '    PG_ACTIVE_MAJOR="$(tr -cd \'0-9\' < /opt/postgres/PG_MAJOR 2>/dev/null)"\n' +
+          '  elif [ -L /opt/postgres ]; then\n' +
+          '    case "$(readlink /opt/postgres 2>/dev/null || true)" in\n' +
+          '      */postgres-17|postgres-17) PG_ACTIVE_MAJOR=17 ;;\n' +
+          '      */postgres-18|postgres-18) PG_ACTIVE_MAJOR=18 ;;\n' +
+          '      */postgres-19|postgres-19) PG_ACTIVE_MAJOR=19 ;;\n' +
+          '    esac\n' +
+          '  fi\n' +
+          'fi\n' +
+          'for _cm in 17 18 19; do\n' +
+          '  _cdir="/data/databases/postgres/$_cm/main"\n' +
+          '  _cex=0; _csz=0\n' +
+          '  if [ ! -L "/data/databases/postgres/$_cm" ] && [ ! -L "$_cdir" ] && [ -f "$_cdir/PG_VERSION" ] && [ ! -L "$_cdir/PG_VERSION" ]; then\n' +
+          '    _cex=1\n' +
+          '    _csz="$(du -sb "$_cdir" 2>/dev/null | awk \'{print $1}\')"\n' +
+          '    case "$_csz" in ""|*[!0-9]*) _csz="$(du -sk "$_cdir" 2>/dev/null | awk \'{print $1 * 1024}\')" ;; esac\n' +
+          '    case "$_csz" in ""|*[!0-9]*) _csz=0 ;; esac\n' +
+          '  fi\n' +
+          '  echo "PG_CLUSTER_${_cm}=${_cex}:${_csz}"\n' +
+          'done\n' +
+          'echo "PG_AVAIL=$PG_AVAIL"\n' +
+          'echo "PG_AVAIL_MAJORS=$PG_AVAIL_MAJORS"\n' +
+          'echo "PG_RUN=$PG_RUN"\n' +
+          'echo "PG_ACTIVE_MAJOR=$PG_ACTIVE_MAJOR"\n' +
+          'echo "PG_VERSION=$PG_VERSION"\n',
       ],
       { user: "root" }
     );
-    const m = String(r.stdout || "").match(/PG_STATUS\s+(\d)\s+(\d)/);
-    if (m) {
-      pgAvailable = m[1] === "1";
-      pgRunning = m[2] === "1";
-      return { available: pgAvailable, running: pgRunning };
-    }
+    const parsed = parsePostgresStatusOutput(r.stdout || "", getManifestDefaultPgMajor(activeManifest));
+    applyPostgresStatusToState(parsed);
+    return parsed;
   } catch {}
-  return { available: pgAvailable, running: pgRunning };
+  return {
+    available: pgAvailable,
+    running: pgRunning,
+    availableMajors: [...pgAvailableMajors],
+    activeMajor: pgRunningMajor,
+    defaultMajor: pgSelectedMajor,
+    serverVersion: pgServerVersion,
+    clusters: pgClusters,
+  };
 }
 
-async function hostStartPostgres({ onStep = null } = {}) {
+async function hostStartPostgres({ pgMajor = null, onStep = null } = {}) {
   if (!vm || !vmReady) throw new Error("VM is not ready.");
-  const PGDATA = "/data/databases/postgres/17/main";
+  let targetMajor = parsePgMajor(pgMajor);
+  if (targetMajor === null) {
+    const preStatus = await hostPostgresStatus();
+    targetMajor = normalizePgMajor(preStatus.defaultMajor, DEFAULT_PG_MAJOR);
+  }
+  const pgCfg = PG_MAJOR_CONFIG[targetMajor];
+  const PGDATA = pgCfg.dataDir;
+  const PGROOT = pgCfg.mountDir;
 
-  // Step 0 Mount PostgreSQL 17 EROFS
+  // Step 0 Mount PostgreSQL <major> EROFS and wire /opt/postgres -> /opt/postgres-<major>
   onStep?.(0);
   const mnt = await vm.exec(
     "sh",
     [
       "-c",
       'set -e\n' +
-        'if [ -L /opt/postgres ] || [ -L /data ] || [ -L /data/databases ] || [ -L /data/databases/postgres ] || [ -L /data/databases/postgres/17 ]; then\n' +
-        '  echo "Refusing symlinked PostgreSQL directory" >&2\n' +
+        buildStopOtherPgMajorsSh(targetMajor) +
+        buildEnsurePgMountSh(targetMajor, { setActiveSymlink: true }) +
+        'if [ -z "$PG_RESOLVED_ROOT" ]; then\n' +
+        `  echo "PostgreSQL ${targetMajor} image is not attached to this VM session. Reboot VM if a newer runtime manifest is available." >&2\n` +
         '  exit 1\n' +
-        'fi\n' +
-        'mkdir -p /opt/postgres /data/databases/postgres/17\n' +
-        'if ! mountpoint -q /opt/postgres; then\n' +
-        DETECT_POSTGRES_DEV_SH +
-        '  if [ -n "$PG_DEV" ]; then\n' +
-        '    mount -t erofs -o ro "$PG_DEV" /opt/postgres\n' +
-        '  elif [ ! -d /opt/postgres/bin ]; then\n' +
-        '    echo "PostgreSQL 17 image is not attached to this VM session. Reboot VM if a newer runtime manifest is available." >&2\n' +
-        '    exit 1\n' +
-        '  fi\n' +
         'fi\n',
     ],
     { user: "root" }
   );
   if ((mnt.exitCode ?? mnt.code) !== 0) {
-    throw new Error((mnt.stderr || "Could not mount PostgreSQL 17 image").trim());
+    throw new Error((mnt.stderr || `Could not mount PostgreSQL ${targetMajor} image`).trim());
   }
 
-  // Step 1 Initialize database cluster
+  // Step 1 Verify data directory security and prepare cluster
   onStep?.(1);
   const initRes = await vm.exec(
     "sh",
@@ -2521,33 +2812,37 @@ async function hostStartPostgres({ onStep = null } = {}) {
       "-c",
       'set -e\n' +
         `PGDATA="${PGDATA}"\n` +
-        'export PATH="/opt/postgres/bin:$PATH"\n' +
-        'export LD_LIBRARY_PATH="/opt/postgres/lib:${LD_LIBRARY_PATH:-}"\n' +
-        'if [ -L /data/databases/postgres ] || [ -L /data/databases/postgres/17 ] || [ -L "$PGDATA" ] || [ -L /tmp/pg_run ]; then\n' +
-        '  echo "Refusing symlinked PostgreSQL data or runtime directory" >&2\n' +
-        '  exit 1\n' +
-        'fi\n' +
-        'mkdir -p "$PGDATA" /tmp/pg_run\n' +
+        `PGROOT="${PGROOT}"\n` +
+        'if [ ! -x "$PGROOT/bin/pg-start" ] && [ -x /opt/postgres/bin/pg-start ]; then PGROOT="/opt/postgres"; fi\n' +
+        'export PATH="$PGROOT/bin:$PATH"\n' +
+        'export LD_LIBRARY_PATH="$PGROOT/lib:${LD_LIBRARY_PATH:-}"\n' +
+        buildPgSymlinkGuardSh(targetMajor) +
+        `mkdir -p "/data/databases/postgres/${targetMajor}" /tmp/pg_run\n` +
         'if ! id -u postgres >/dev/null 2>&1; then\n' +
         '  useradd -r -d /data/databases/postgres -s /bin/sh postgres 2>/dev/null || adduser --system --home /data/databases/postgres postgres 2>/dev/null || true\n' +
         'fi\n' +
-        'if [ -n "$(find -P /data/databases/postgres /tmp/pg_run -type l 2>/dev/null | head -n 1)" ]; then\n' +
-        '  echo "Refusing symlinks inside PostgreSQL directory" >&2\n' +
-        '  exit 1\n' +
-        'fi\n' +
-        'chown -hR postgres:postgres /data/databases/postgres /tmp/pg_run 2>/dev/null || chown -hR postgres /data/databases/postgres /tmp/pg_run 2>/dev/null || true\n' +
-        'chmod 700 "$PGDATA" 2>/dev/null || true\n' +
-        'if [ ! -x /opt/postgres/bin/pg-start ] && [ ! -f "$PGDATA/PG_VERSION" ]; then\n' +
-        '  su -s /bin/sh postgres -c "PATH=/opt/postgres/bin:$PATH LD_LIBRARY_PATH=/opt/postgres/lib initdb -D \'$PGDATA\' -U postgres --auth=trust --encoding=UTF8 --no-locale"\n' +
+        'if [ -x "$PGROOT/bin/pg-start" ]; then\n' +
+        `  chown postgres:postgres /data/databases/postgres "/data/databases/postgres/${targetMajor}" /tmp/pg_run 2>/dev/null || true\n` +
+        '  if [ -d "$PGDATA" ]; then\n' +
+        '    chown -hR postgres:postgres "$PGDATA" 2>/dev/null || chown -hR postgres "$PGDATA" 2>/dev/null || true\n' +
+        '    chmod 700 "$PGDATA" 2>/dev/null || true\n' +
+        '  fi\n' +
+        'else\n' +
+        '  mkdir -p "$PGDATA"\n' +
+        `  chown -hR postgres:postgres "/data/databases/postgres/${targetMajor}" /tmp/pg_run 2>/dev/null || chown -hR postgres "/data/databases/postgres/${targetMajor}" /tmp/pg_run 2>/dev/null || true\n` +
+        '  chmod 700 "$PGDATA" 2>/dev/null || true\n' +
+        '  if [ ! -f "$PGDATA/PG_VERSION" ]; then\n' +
+        '    su -s /bin/sh postgres -c "PATH=$PGROOT/bin:$PATH LD_LIBRARY_PATH=$PGROOT/lib initdb -D \'$PGDATA\' -U postgres --auth=trust --encoding=UTF8 --no-locale"\n' +
+        '  fi\n' +
         'fi\n',
     ],
     { user: "root" }
   );
   if ((initRes.exitCode ?? initRes.code) !== 0) {
-    throw new Error((initRes.stderr || "Could not initialize PostgreSQL 17 cluster").trim());
+    throw new Error((initRes.stderr || `Could not initialize PostgreSQL ${targetMajor} cluster`).trim());
   }
 
-  // Step 2 Start PostgreSQL on 127.0.0.1:5432
+  // Step 2 Start PostgreSQL <major> on 127.0.0.1:5432 (dynamic PGTune + io_method=sync)
   onStep?.(2);
   const startRes = await vm.exec(
     "sh",
@@ -2555,21 +2850,23 @@ async function hostStartPostgres({ onStep = null } = {}) {
       "-c",
       'set -e\n' +
         `PGDATA="${PGDATA}"\n` +
-        'export PATH="/opt/postgres/bin:$PATH"\n' +
-        'export LD_LIBRARY_PATH="/opt/postgres/lib:${LD_LIBRARY_PATH:-}"\n' +
-        'if [ -x /opt/postgres/bin/pg-start ]; then\n' +
-        '  /opt/postgres/bin/pg-start "$PGDATA"\n' +
+        `PGROOT="${PGROOT}"\n` +
+        'if [ ! -x "$PGROOT/bin/pg-start" ] && [ -x /opt/postgres/bin/pg-start ]; then PGROOT="/opt/postgres"; fi\n' +
+        'export PATH="$PGROOT/bin:$PATH"\n' +
+        'export LD_LIBRARY_PATH="$PGROOT/lib:${LD_LIBRARY_PATH:-}"\n' +
+        'if [ -x "$PGROOT/bin/pg-start" ]; then\n' +
+        '  "$PGROOT/bin/pg-start" "$PGDATA"\n' +
         'else\n' +
-        '  if ! /opt/postgres/bin/pg_isready -h 127.0.0.1 -p 5432 -q 2>/dev/null; then\n' +
-        '    su -s /bin/sh postgres -c "PATH=/opt/postgres/bin:$PATH LD_LIBRARY_PATH=/opt/postgres/lib pg_ctl -D \'$PGDATA\' -l /tmp/postgres.log -o \\"-h 127.0.0.1 -p 5432 -k /tmp\\" start"\n' +
+        '  if ! "$PGROOT/bin/pg_isready" -h 127.0.0.1 -p 5432 -q 2>/dev/null; then\n' +
+        `    su -s /bin/sh postgres -c "PATH=$PGROOT/bin:$PATH LD_LIBRARY_PATH=$PGROOT/lib pg_ctl -D '$PGDATA' -l /tmp/postgres-${targetMajor}.log -o \\"-h 127.0.0.1 -p 5432 -k /tmp\\" start"\n` +
         '  fi\n' +
         'fi\n' +
         'i=0\n' +
-        'while ! /opt/postgres/bin/pg_isready -h 127.0.0.1 -p 5432 -q 2>/dev/null; do\n' +
+        'while ! "$PGROOT/bin/pg_isready" -h 127.0.0.1 -p 5432 -q 2>/dev/null; do\n' +
         '  i=$((i + 1))\n' +
         '  if [ "$i" -ge 40 ]; then\n' +
-        '    tail -n 20 /tmp/postgres.log 2>/dev/null >&2 || true\n' +
-        '    echo "PostgreSQL 17 did not become ready on 127.0.0.1:5432" >&2\n' +
+        `    tail -n 20 "/tmp/postgres-${targetMajor}.log" /tmp/postgres.log 2>/dev/null >&2 || true\n` +
+        `    echo "PostgreSQL ${targetMajor} did not become ready on 127.0.0.1:5432" >&2\n` +
         '    exit 1\n' +
         '  fi\n' +
         '  sleep 0.25\n' +
@@ -2578,7 +2875,7 @@ async function hostStartPostgres({ onStep = null } = {}) {
     { user: "root" }
   );
   if ((startRes.exitCode ?? startRes.code) !== 0) {
-    throw new Error((startRes.stderr || "Could not start PostgreSQL 17").trim());
+    throw new Error((startRes.stderr || `Could not start PostgreSQL ${targetMajor}`).trim());
   }
 
   // Step 3 Create livemd database
@@ -2587,10 +2884,15 @@ async function hostStartPostgres({ onStep = null } = {}) {
     "sh",
     [
       "-c",
-      'export PATH="/opt/postgres/bin:$PATH"\n' +
-        'export LD_LIBRARY_PATH="/opt/postgres/lib:${LD_LIBRARY_PATH:-}"\n' +
-        'if ! psql -h 127.0.0.1 -p 5432 -U postgres -tAc "SELECT 1 FROM pg_database WHERE datname=\'livemd\'" 2>/dev/null | grep -q 1; then\n' +
-        '  createdb -h 127.0.0.1 -p 5432 -U postgres livemd\n' +
+      'set -e\n' +
+        `PGROOT="${PGROOT}"\n` +
+        'if [ ! -x "$PGROOT/bin/psql" ] && [ -x /opt/postgres/bin/psql ]; then PGROOT="/opt/postgres"; fi\n' +
+        'export PATH="$PGROOT/bin:$PATH"\n' +
+        'export LD_LIBRARY_PATH="$PGROOT/lib:${LD_LIBRARY_PATH:-}"\n' +
+        'if [ -x "$PGROOT/bin/pg-ensure-db" ]; then\n' +
+        '  "$PGROOT/bin/pg-ensure-db" livemd\n' +
+        'elif ! "$PGROOT/bin/psql" -h 127.0.0.1 -p 5432 -U postgres -tAc "SELECT 1 FROM pg_database WHERE datname=\'livemd\'" 2>/dev/null | grep -q 1; then\n' +
+        '  "$PGROOT/bin/createdb" -h 127.0.0.1 -p 5432 -U postgres livemd\n' +
         'fi\n' +
         'sync\n',
     ],
@@ -2600,42 +2902,317 @@ async function hostStartPostgres({ onStep = null } = {}) {
     throw new Error((dbRes.stderr || "Could not create livemd database").trim());
   }
 
-  pgAvailable = true;
-  pgRunning = true;
-  return { available: true, running: true };
+  const st = await hostPostgresStatus();
+  return {
+    ...st,
+    available: true,
+    running: true,
+    pgMajor: st.activeMajor ?? targetMajor,
+    activeMajor: st.activeMajor ?? targetMajor,
+  };
 }
 
-async function hostStopPostgres() {
+async function hostStopPostgres({ pgMajor = null } = {}) {
   if (!vm || !vmReady) throw new Error("VM is not ready.");
-  const PGDATA = "/data/databases/postgres/17/main";
-  const res = await vm.exec(
-    "sh",
-    [
-      "-c",
-      `PGDATA="${PGDATA}"\n` +
-        'export PATH="/opt/postgres/bin:$PATH"\n' +
-        'export LD_LIBRARY_PATH="/opt/postgres/lib:${LD_LIBRARY_PATH:-}"\n' +
-        'if [ -x /opt/postgres/bin/pg-stop ]; then\n' +
-        '  /opt/postgres/bin/pg-stop "$PGDATA" || true\n' +
-        'elif [ -x /opt/postgres/bin/pg_ctl ] && [ -d "$PGDATA" ]; then\n' +
-        '  su -s /bin/sh postgres -c "PATH=/opt/postgres/bin:$PATH LD_LIBRARY_PATH=/opt/postgres/lib pg_ctl -D \'$PGDATA\' -m fast stop" 2>/dev/null || true\n' +
-        'else\n' +
+  const explicitMajor = parsePgMajor(pgMajor);
+  const stopBlock =
+    explicitMajor !== null
+      ? buildPgStopMajorSh(explicitMajor)
+      : [...SUPPORTED_PG_MAJORS]
+          .reverse()
+          .map((m) => buildPgStopMajorSh(m))
+          .join("") +
+        'if pgrep -x postgres >/dev/null 2>&1; then\n' +
         '  pkill -TERM -x postgres 2>/dev/null || true\n' +
-        'fi\n' +
-        DETECT_POSTGRES_DEV_SH +
-        'AVAIL=0; if [ -n "$PG_DEV" ] || [ -d /opt/postgres/bin ]; then AVAIL=1; fi\n' +
-        'echo "PG_AVAIL $AVAIL"\n' +
-        'sync\n',
-    ],
-    { user: "root" }
-  );
+        'fi\n';
+
+  const res = await vm.exec("sh", ["-c", stopBlock + "sync\n"], { user: "root" });
   if ((res.exitCode ?? res.code) !== 0) {
-    throw new Error((res.stderr || "Could not stop PostgreSQL 17").trim());
+    throw new Error((res.stderr || `Could not stop PostgreSQL ${explicitMajor || ""}`.trim()).trim());
   }
-  const availMatch = String(res.stdout || "").match(/PG_AVAIL\s+(\d)/);
-  if (availMatch) pgAvailable = availMatch[1] === "1";
+  const st = await hostPostgresStatus();
   pgRunning = false;
-  return { available: pgAvailable, running: false };
+  pgRunningMajor = null;
+  return { ...st, running: false, activeMajor: null };
+}
+
+async function hostSwitchPostgresVersion({
+  fromMajor = null,
+  toMajor,
+  migrate = true,
+  mode = null,
+  onStep = null,
+} = {}) {
+  if (!vm || !vmReady) throw new Error("VM is not ready.");
+  const dstMajor = parsePgMajor(toMajor);
+  if (dstMajor === null) {
+    throw new Error(`Unsupported PostgreSQL version (${String(toMajor)}). Expected 17, 18, or 19.`);
+  }
+
+  const preStatus = await hostPostgresStatus();
+  const srcMajor = parsePgMajor(fromMajor) ?? preStatus.activeMajor;
+
+  if (!srcMajor || srcMajor === dstMajor) {
+    const started = await hostStartPostgres({ pgMajor: dstMajor, onStep });
+    return {
+      ...started,
+      fromMajor: srcMajor ?? dstMajor,
+      toMajor: dstMajor,
+      migrated: false,
+      mode: "start",
+    };
+  }
+
+  const targetExists = Boolean(preStatus.clusters?.[dstMajor]?.exists);
+  let effectiveMode = mode;
+  if (effectiveMode !== "migrate" && effectiveMode !== "existing" && effectiveMode !== "fresh") {
+    effectiveMode = migrate ? "migrate" : targetExists ? "existing" : "fresh";
+  }
+
+  const srcCfg = PG_MAJOR_CONFIG[srcMajor];
+  const dstCfg = PG_MAJOR_CONFIG[dstMajor];
+  const dumperMajor = Math.max(srcMajor, dstMajor);
+  const dumperRoot = PG_MAJOR_CONFIG[dumperMajor].mountDir;
+
+  let dumpPath = "";
+  let stoppedSource = false;
+
+  const rollbackToSource = async () => {
+    const rbScript =
+      (dumpPath ? `rm -f -- ${shQuote(dumpPath)}\n` : "") +
+      buildPgStopMajorSh(dstMajor) +
+      buildEnsurePgMountSh(srcMajor, { setActiveSymlink: true }) +
+      `if [ -n "$PG_RESOLVED_ROOT" ] && [ -x "$PG_RESOLVED_ROOT/bin/pg-start" ]; then\n` +
+      `  "$PG_RESOLVED_ROOT/bin/pg-start" "${srcCfg.dataDir}" || true\n` +
+      'fi\n' +
+      'sync\n';
+    await vm.exec("sh", ["-c", rbScript], { user: "root" }).catch(() => {});
+    await hostPostgresStatus().catch(() => {});
+  };
+
+  try {
+    // Step 0 Mount target (and source when migrating) read-only BEFORE stopping source
+    onStep?.(0);
+    const mountScript =
+      'set -e\n' +
+      (effectiveMode === "migrate" ? buildEnsurePgMountSh(srcMajor, { setActiveSymlink: false }) + 'SRC_ROOT="$PG_RESOLVED_ROOT"\n' : "") +
+      buildEnsurePgMountSh(dstMajor, { setActiveSymlink: false }) +
+      'DST_ROOT="$PG_RESOLVED_ROOT"\n' +
+      'if [ -z "$DST_ROOT" ]; then\n' +
+      `  echo "PostgreSQL ${dstMajor} image is not attached to this VM session." >&2\n` +
+      '  exit 1\n' +
+      'fi\n' +
+      (effectiveMode === "migrate"
+        ? 'if [ -z "$SRC_ROOT" ]; then\n' +
+          `  echo "PostgreSQL ${srcMajor} image is not attached to this VM session." >&2\n` +
+          '  exit 1\n' +
+          'fi\n'
+        : "");
+    const mntRes = await vm.exec("sh", ["-c", mountScript], { user: "root" });
+    if ((mntRes.exitCode ?? mntRes.code) !== 0) {
+      throw new Error((mntRes.stderr || `Could not mount PostgreSQL ${dstMajor} image`).trim());
+    }
+
+    if (effectiveMode === "migrate") {
+      // Step 1 Dump livemd database using Math.max(fromMajor, toMajor) pg_dump
+      onStep?.(1);
+      const dumpRes = await vm.exec(
+        "sh",
+        [
+          "-c",
+          'set -e\n' +
+            buildPgSymlinkGuardSh(srcMajor) +
+            buildPgSymlinkGuardSh(dstMajor) +
+            `DUMPER_BIN="${dumperRoot}/bin/pg_dump"\n` +
+            'if [ ! -x "$DUMPER_BIN" ]; then\n' +
+            `  echo "PostgreSQL ${dumperMajor} pg_dump is unavailable" >&2\n` +
+            '  exit 1\n' +
+            'fi\n' +
+            `SRC_ROOT="${srcCfg.mountDir}"\n` +
+            'if [ ! -x "$SRC_ROOT/bin/psql" ] && [ -x /opt/postgres/bin/psql ]; then SRC_ROOT="/opt/postgres"; fi\n' +
+            'if [ -x "$SRC_ROOT/bin/pg-ensure-db" ]; then\n' +
+            '  "$SRC_ROOT/bin/pg-ensure-db" livemd\n' +
+            'fi\n' +
+            'umask 077\n' +
+            'DUMP_FILE="$(mktemp /tmp/livemd_pg_migrate.XXXXXX)"\n' +
+            'if ! "$DUMPER_BIN" -h 127.0.0.1 -p 5432 -U postgres --no-owner --no-acl -d livemd > "$DUMP_FILE"; then\n' +
+            '  rm -f -- "$DUMP_FILE"\n' +
+            '  exit 1\n' +
+            'fi\n' +
+            'if [ ! -s "$DUMP_FILE" ]; then\n' +
+            '  rm -f -- "$DUMP_FILE"\n' +
+            `  echo "PostgreSQL ${dumperMajor} pg_dump produced an empty migration dump" >&2\n` +
+            '  exit 1\n' +
+            'fi\n' +
+            'echo "DUMP_FILE=$DUMP_FILE"\n',
+        ],
+        { user: "root" }
+      );
+      const dumpMatch = /^DUMP_FILE=(\/tmp\/livemd_pg_migrate\.[A-Za-z0-9._-]+)$/m.exec(
+        String(dumpRes.stdout || "")
+      );
+      if ((dumpRes.exitCode ?? dumpRes.code) !== 0 || !dumpMatch) {
+        throw new Error(
+          (dumpRes.stderr || dumpRes.stdout || `Could not dump livemd from PostgreSQL ${srcMajor}`).trim()
+        );
+      }
+      dumpPath = dumpMatch[1];
+
+      // Step 2 Stop source PG <fromMajor> and start target PG <toMajor>
+      onStep?.(2);
+      stoppedSource = true;
+      const stopStartRes = await vm.exec(
+        "sh",
+        [
+          "-c",
+          'set -e\n' +
+            buildPgStopMajorSh(srcMajor) +
+            buildStopOtherPgMajorsSh(dstMajor) +
+            buildEnsurePgMountSh(dstMajor, { setActiveSymlink: true }) +
+            'if [ -z "$PG_RESOLVED_ROOT" ]; then echo "Target PostgreSQL mount unavailable" >&2; exit 1; fi\n' +
+            `"$PG_RESOLVED_ROOT/bin/pg-start" "${dstCfg.dataDir}"\n` +
+            'i=0\n' +
+            'while ! "$PG_RESOLVED_ROOT/bin/pg_isready" -h 127.0.0.1 -p 5432 -q 2>/dev/null; do\n' +
+            '  i=$((i + 1))\n' +
+            '  if [ "$i" -ge 40 ]; then\n' +
+            `    echo "PostgreSQL ${dstMajor} did not become ready on 127.0.0.1:5432" >&2\n` +
+            '    exit 1\n' +
+            '  fi\n' +
+            '  sleep 0.25\n' +
+            'done\n',
+        ],
+        { user: "root" }
+      );
+      if ((stopStartRes.exitCode ?? stopStartRes.code) !== 0) {
+        throw new Error(
+          (stopStartRes.stderr || `Could not start PostgreSQL ${dstMajor}`).trim()
+        );
+      }
+
+      // Step 3 Restore dump into target livemd DB with ON_ERROR_STOP=1
+      onStep?.(3);
+      const restoreRes = await vm.exec(
+        "sh",
+        [
+          "-c",
+          'set -e\n' +
+            `DST_ROOT="${dstCfg.mountDir}"\n` +
+            `DUMP_FILE=${shQuote(dumpPath)}\n` +
+            'if [ -x "$DST_ROOT/bin/pg-drop-db" ]; then\n' +
+            '  "$DST_ROOT/bin/pg-drop-db" livemd\n' +
+            'else\n' +
+            '  "$DST_ROOT/bin/dropdb" --if-exists -h 127.0.0.1 -p 5432 -U postgres livemd\n' +
+            'fi\n' +
+            'if [ -x "$DST_ROOT/bin/pg-ensure-db" ]; then\n' +
+            '  "$DST_ROOT/bin/pg-ensure-db" livemd\n' +
+            'else\n' +
+            '  "$DST_ROOT/bin/createdb" -h 127.0.0.1 -p 5432 -U postgres livemd\n' +
+            'fi\n' +
+            '"$DST_ROOT/bin/psql" -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U postgres -d livemd -f "$DUMP_FILE"\n' +
+            'rm -f -- "$DUMP_FILE"\n' +
+            'sync\n',
+        ],
+        { user: "root" }
+      );
+      if ((restoreRes.exitCode ?? restoreRes.code) !== 0) {
+        throw new Error(
+          (restoreRes.stderr || `Could not restore livemd into PostgreSQL ${dstMajor}`).trim()
+        );
+      }
+      dumpPath = "";
+    } else {
+      // Step 1 Stop source PostgreSQL <fromMajor>
+      onStep?.(1);
+      stoppedSource = true;
+      const stopRes = await vm.exec(
+        "sh",
+        [
+          "-c",
+          'set -e\n' + buildPgStopMajorSh(srcMajor) + buildStopOtherPgMajorsSh(dstMajor),
+        ],
+        { user: "root" }
+      );
+      if ((stopRes.exitCode ?? stopRes.code) !== 0) {
+        throw new Error((stopRes.stderr || `Could not stop PostgreSQL ${srcMajor}`).trim());
+      }
+
+      // Step 2 Start target PostgreSQL <toMajor>
+      onStep?.(2);
+      const startDstRes = await vm.exec(
+        "sh",
+        [
+          "-c",
+          'set -e\n' +
+            buildEnsurePgMountSh(dstMajor, { setActiveSymlink: true }) +
+            'if [ -z "$PG_RESOLVED_ROOT" ]; then echo "Target PostgreSQL mount unavailable" >&2; exit 1; fi\n' +
+            `"$PG_RESOLVED_ROOT/bin/pg-start" "${dstCfg.dataDir}"\n` +
+            'i=0\n' +
+            'while ! "$PG_RESOLVED_ROOT/bin/pg_isready" -h 127.0.0.1 -p 5432 -q 2>/dev/null; do\n' +
+            '  i=$((i + 1))\n' +
+            '  if [ "$i" -ge 40 ]; then\n' +
+            `    echo "PostgreSQL ${dstMajor} did not become ready on 127.0.0.1:5432" >&2\n` +
+            '    exit 1\n' +
+            '  fi\n' +
+            '  sleep 0.25\n' +
+            'done\n',
+        ],
+        { user: "root" }
+      );
+      if ((startDstRes.exitCode ?? startDstRes.code) !== 0) {
+        throw new Error((startDstRes.stderr || `Could not start PostgreSQL ${dstMajor}`).trim());
+      }
+
+      // Step 3 Prepare livemd DB (fresh recreates livemd; existing ensures it without wiping)
+      onStep?.(3);
+      const prepDbRes = await vm.exec(
+        "sh",
+        [
+          "-c",
+          'set -e\n' +
+            `DST_ROOT="${dstCfg.mountDir}"\n` +
+            (effectiveMode === "fresh"
+              ? 'if [ -x "$DST_ROOT/bin/pg-drop-db" ]; then "$DST_ROOT/bin/pg-drop-db" livemd; else "$DST_ROOT/bin/dropdb" --if-exists -h 127.0.0.1 -p 5432 -U postgres livemd; fi\n'
+              : "") +
+            'if [ -x "$DST_ROOT/bin/pg-ensure-db" ]; then\n' +
+            '  "$DST_ROOT/bin/pg-ensure-db" livemd\n' +
+            'elif ! "$DST_ROOT/bin/psql" -h 127.0.0.1 -p 5432 -U postgres -tAc "SELECT 1 FROM pg_database WHERE datname=\'livemd\'" 2>/dev/null | grep -q 1; then\n' +
+            '  "$DST_ROOT/bin/createdb" -h 127.0.0.1 -p 5432 -U postgres livemd\n' +
+            'fi\n' +
+            'sync\n',
+        ],
+        { user: "root" }
+      );
+      if ((prepDbRes.exitCode ?? prepDbRes.code) !== 0) {
+        throw new Error(
+          (prepDbRes.stderr || `Could not prepare livemd database on PostgreSQL ${dstMajor}`).trim()
+        );
+      }
+    }
+
+    const st = await hostPostgresStatus();
+    return {
+      ...st,
+      available: true,
+      running: true,
+      pgMajor: st.activeMajor ?? dstMajor,
+      activeMajor: st.activeMajor ?? dstMajor,
+      fromMajor: srcMajor,
+      toMajor: dstMajor,
+      mode: effectiveMode,
+      migrated: effectiveMode === "migrate",
+    };
+  } catch (err) {
+    if (stoppedSource) {
+      await rollbackToSource();
+    } else if (dumpPath) {
+      await vm.exec("rm", ["-f", "--", dumpPath], { user: "root" }).catch(() => {});
+    }
+    throw new Error(
+      `PostgreSQL ${srcMajor} to ${dstMajor} switch failed (${err?.message || err})${
+        stoppedSource ? `, restored PostgreSQL ${srcMajor}` : ""
+      }`
+    );
+  }
 }
 
 async function executeHostOperation(op, args = {}) {
@@ -2657,6 +3234,11 @@ async function executeHostOperation(op, args = {}) {
       version: runningAppVersion,
       pgAvailable,
       pgRunning,
+      pgAvailableMajors: [...pgAvailableMajors],
+      pgRunningMajor,
+      pgSelectedMajor,
+      pgServerVersion,
+      pgClusters,
       localMountActive: Boolean(activeLocalMount),
     };
   }
@@ -2813,11 +3395,20 @@ async function executeHostOperation(op, args = {}) {
   }
 
   if (op === "startPostgres") {
-    return hostStartPostgres();
+    return hostStartPostgres({ pgMajor: args?.pgMajor ?? null });
   }
 
   if (op === "stopPostgres") {
-    return hostStopPostgres();
+    return hostStopPostgres({ pgMajor: args?.pgMajor ?? null });
+  }
+
+  if (op === "switchPostgresVersion") {
+    return hostSwitchPostgresVersion({
+      fromMajor: args?.fromMajor ?? null,
+      toMajor: args?.toMajor,
+      migrate: args?.migrate,
+      mode: args?.mode ?? null,
+    });
   }
 
   throw new Error(`Unknown RPC operation (${op})`);
@@ -3494,6 +4085,7 @@ function buildKernelOptions({
   restoreSnap = null,
   compiledKernel = null,
   includePostgres = undefined,
+  includePostgresMajors = undefined,
 }) {
   const netSpec = configuredWispUrl
     ? {
@@ -3509,7 +4101,6 @@ function buildKernelOptions({
 
   const deb = manifest.images.debian;
   const rt = manifest.images.runtime;
-  const pg = manifest.images?.postgres;
 
   const isAlignedBlockBytes = (b) =>
     typeof b === "number" && Number.isSafeInteger(b) && b > 0 && b % 512 === 0;
@@ -3579,14 +4170,54 @@ function buildKernelOptions({
 
   const disks = [runtimeDiskSpec, systemDiskSpec, personalDiskSpec];
 
-  // Opt-in lazy PostgreSQL 17 EROFS (/dev/wde) when available and compatible with snapshot disk slots
-  const includePostgresSlot = Boolean(
-    pg?.url &&
-      (typeof includePostgres === "boolean"
-        ? includePostgres
-        : !restoreSnap || manifest?.preboot?.hasPostgresSlot === true)
-  );
-  if (includePostgresSlot) {
+  // Opt-in lazy PostgreSQL 17/18/19 EROFS (/dev/wde, /dev/wdf, /dev/wdg) in fixed deterministic order [17, 18, 19]
+  const resolvePgSlots =
+    typeof getManifestPostgresSlots === "function"
+      ? getManifestPostgresSlots
+      : (m, opts) => {
+          const imgs = m?.images || {};
+          const specs = [
+            [17, "postgres"],
+            [18, "postgres18"],
+            [19, "postgres19"],
+          ];
+          const avail = [];
+          for (const [major, key] of specs) {
+            const img = imgs[key];
+            if (!img?.url) break;
+            avail.push({ major, image: img });
+          }
+          if (avail.length === 0 || opts.includePostgres === false) return [];
+          if (Array.isArray(opts.includePostgresMajors)) {
+            const wanted = new Set(opts.includePostgresMajors.map(Number));
+            const out = [];
+            for (const s of avail) {
+              if (!wanted.has(s.major)) break;
+              out.push(s);
+            }
+            return out;
+          }
+          if (opts.includePostgres === true || !opts.restoreSnap) return avail;
+          if (Array.isArray(m?.preboot?.postgresVersions)) {
+            const wanted = new Set(m.preboot.postgresVersions.map(Number));
+            const out = [];
+            for (const s of avail) {
+              if (!wanted.has(s.major)) break;
+              out.push(s);
+            }
+            return out;
+          }
+          if (m?.preboot?.hasPostgresSlot === true) return avail[0]?.major === 17 ? [avail[0]] : [];
+          return [];
+        };
+
+  const pgSlots = resolvePgSlots(manifest, {
+    restoreSnap,
+    includePostgres,
+    includePostgresMajors,
+  });
+  for (const slot of pgSlots) {
+    const pg = slot.image;
     const pgCanLazyOpen = isAlignedBlockBytes(pg.bytes) && Boolean(pg.sha256);
     disks.push({
       kind: "http",
@@ -3596,7 +4227,10 @@ function buildKernelOptions({
       ...(pgCanLazyOpen ? { size: pg.bytes, lazyOpen: true } : {}),
     });
   }
-  activeVmHasPostgresSlot = includePostgresSlot;
+  activeVmHasPostgresSlot = pgSlots.length > 0;
+  if (typeof activeVmPostgresMajors !== "undefined") {
+    activeVmPostgresMajors = pgSlots.map((s) => s.major);
+  }
 
   return {
     ...(compiledKernel ? { kernel: compiledKernel } : {}),
@@ -4262,6 +4896,9 @@ async function startAsHost({ fresh = false } = {}) {
   vmSuspended = false;
   livebookReady = false;
   pgRunning = false;
+  pgRunningMajor = null;
+  pgPendingSwitchTo = null;
+  pgServerVersion = "";
   setTopStatus("busy", "Booting VM...");
   updateRoleLabels();
 
@@ -4315,6 +4952,9 @@ async function startAsHost({ fresh = false } = {}) {
         const compiledKernel = await getCompiledKernelModule(activeManifest);
         const includeSavedPg =
           typeof saved.meta.hasPostgresSlot === "boolean" ? saved.meta.hasPostgresSlot : undefined;
+        const savedPgMajors = Array.isArray(saved.meta.postgresVersions)
+          ? saved.meta.postgresVersions
+          : undefined;
         let resumeBytes = saved.bytes;
         vm = await createKernelWithOpfsRetry(
           async () => {
@@ -4334,6 +4974,7 @@ async function startAsHost({ fresh = false } = {}) {
               restoreSnap: rawSnapBytes,
               compiledKernel,
               includePostgres: includeSavedPg,
+              includePostgresMajors: savedPgMajors,
             });
           },
           2
@@ -4675,6 +5316,9 @@ async function teardownHostVmForHandoff() {
   vmReady = false;
   livebookReady = false;
   pgRunning = false;
+  pgRunningMajor = null;
+  pgPendingSwitchTo = null;
+  pgServerVersion = "";
 
   const stopSettled = await waitForVmStopBounded(oldVm, 15000);
   if (!stopSettled) {
@@ -4876,8 +5520,15 @@ async function startAsPeer() {
         try {
           const st = await callHostRpc("getStats");
           Object.assign(metrics, st);
-          if (typeof st.pgAvailable === "boolean") pgAvailable = st.pgAvailable;
-          if (typeof st.pgRunning === "boolean") pgRunning = st.pgRunning;
+          applyPostgresStatusToState({
+            available: st.pgAvailable,
+            running: st.pgRunning,
+            availableMajors: st.pgAvailableMajors,
+            activeMajor: st.pgRunningMajor,
+            defaultMajor: st.pgSelectedMajor,
+            serverVersion: st.pgServerVersion,
+            clusters: st.pgClusters,
+          });
           if (st.version) checkPeerHostVersionMismatch(st.version);
           if (st.hostBridgeId) syncPeerHostBridgeId(st.hostBridgeId);
           if (st.livebookReady) {
@@ -4911,8 +5562,15 @@ async function startAsPeer() {
         try {
           const st = await callHostRpc("getStats");
           Object.assign(metrics, st);
-          if (typeof st.pgAvailable === "boolean") pgAvailable = st.pgAvailable;
-          if (typeof st.pgRunning === "boolean") pgRunning = st.pgRunning;
+          applyPostgresStatusToState({
+            available: st.pgAvailable,
+            running: st.pgRunning,
+            availableMajors: st.pgAvailableMajors,
+            activeMajor: st.pgRunningMajor,
+            defaultMajor: st.pgSelectedMajor,
+            serverVersion: st.pgServerVersion,
+            clusters: st.pgClusters,
+          });
           if (st.version) checkPeerHostVersionMismatch(st.version);
           if (st.hostBridgeId) syncPeerHostBridgeId(st.hostBridgeId);
           updateDriveIndicators();
@@ -5105,6 +5763,7 @@ async function suspendSession() {
           mac: configuredMac,
           netEnabled: Boolean(configuredWispUrl),
           hasPostgresSlot: activeVmHasPostgresSlot,
+          postgresVersions: [...activeVmPostgresMajors],
           manifest: activeManifest,
           appVersion: runningAppVersion,
         };
@@ -5123,6 +5782,9 @@ async function suspendSession() {
     vmReady = false;
     livebookReady = false;
     pgRunning = false;
+    pgRunningMajor = null;
+    pgPendingSwitchTo = null;
+    pgServerVersion = "";
     vmSuspended = true;
     cluster?.postMessage({ type: "HOST_SUSPENDED", tabId });
 
@@ -5187,6 +5849,9 @@ async function rebootVm() {
   vmReady = false;
   livebookReady = false;
   pgRunning = false;
+  pgRunningMajor = null;
+  pgPendingSwitchTo = null;
+  pgServerVersion = "";
   await waitForVmStopBounded(oldVm, 15000);
   $("boot-screen").style.display = "flex";
   $("iframe-host").style.display = "none";
@@ -5198,7 +5863,7 @@ async function rebootVm() {
 function manifestChanged(latest, current) {
   if (!latest || !current) return false;
   if (latest.version !== current.version) return true;
-  for (const k of ["debian", "runtime", "postgres"]) {
+  for (const k of ["debian", "runtime", "postgres", "postgres18", "postgres19"]) {
     const a = latest.images?.[k];
     const b = current.images?.[k];
     if (!a || !b) continue;
@@ -5312,57 +5977,212 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
-// ---------- PostgreSQL 17 UI Wiring ----------
+// ---------- Multi-Version PostgreSQL (17/18/19) UI Wiring ----------
 function renderPostgresControls() {
   const btnToggle = $("btn-pg-toggle");
   const btnSnippet = $("btn-pg-snippet");
   const desc = $("st-pg-desc");
+  const segWrap = $("seg-pg-major");
+  const switchBox = $("pg-switch-box");
+  const switchTitle = $("pg-switch-title");
+  const switchDesc = $("pg-switch-desc");
+  const btnMigrate = $("btn-pg-switch-migrate");
+  const btnDirect = $("btn-pg-switch-direct");
+  const btnCancel = $("btn-pg-switch-cancel");
   if (!btnToggle || !desc) return;
+
+  const activeMajor = pgRunning
+    ? normalizePgMajor(pgRunningMajor, pgSelectedMajor)
+    : normalizePgMajor(pgSelectedMajor, DEFAULT_PG_MAJOR);
+
+  if (segWrap) {
+    segWrap.querySelectorAll("[data-pg-major]").forEach((btn) => {
+      const m = parsePgMajor(btn.dataset.pgMajor);
+      const isAttached =
+        pgAvailableMajors.length === 0 ? true : pgAvailableMajors.includes(m);
+      btn.classList.toggle("active", m === activeMajor);
+      btn.disabled = pgBusy || !livebookReady || !isAttached;
+      btn.title = isAttached
+        ? `PostgreSQL ${m}${pgClusters[m]?.exists ? " (cluster on disk)" : ""}`
+        : `PostgreSQL ${m} image is not attached to this VM session`;
+    });
+  }
+
+  if (switchBox) {
+    const showSwitch = Boolean(
+      pgRunning &&
+        !pgBusy &&
+        pgPendingSwitchTo !== null &&
+        pgPendingSwitchTo !== activeMajor
+    );
+    switchBox.hidden = !showSwitch;
+    if (showSwitch && switchTitle && switchDesc && btnMigrate && btnDirect && btnCancel) {
+      const targetExists = Boolean(pgClusters[pgPendingSwitchTo]?.exists);
+      switchTitle.textContent = `Switch PostgreSQL ${activeMajor} to ${pgPendingSwitchTo}`;
+      switchDesc.textContent = `PostgreSQL ${activeMajor} stays untouched in /data/databases/postgres/${activeMajor}/main as a backup.`;
+      btnMigrate.textContent = "Migrate Data (pg_dump)";
+      btnDirect.textContent = targetExists
+        ? `Use Existing PG ${pgPendingSwitchTo}`
+        : `Start Fresh PG ${pgPendingSwitchTo}`;
+      btnMigrate.disabled = pgBusy;
+      btnDirect.disabled = pgBusy;
+      btnCancel.disabled = pgBusy;
+    }
+  }
 
   if (pgBusy) {
     btnToggle.disabled = true;
-    btnToggle.textContent = pgRunning ? "Stopping..." : "Starting...";
+    btnToggle.textContent = pgRunning ? "Working..." : "Starting...";
     return;
   }
 
   btnToggle.disabled = !livebookReady;
   if (pgRunning) {
-    btnToggle.textContent = "Stop PG 17";
+    btnToggle.textContent = `Stop PG ${activeMajor}`;
     btnToggle.classList.remove("primary");
     btnToggle.classList.add("danger");
     if (btnSnippet) btnSnippet.hidden = false;
-    desc.textContent = "PostgreSQL 17 is running on 127.0.0.1:5432 with database livemd and user postgres.";
+    const verLabel = pgServerVersion || String(activeMajor);
+    desc.textContent = `PostgreSQL ${verLabel} is running on 127.0.0.1:5432 with database livemd and user postgres.`;
   } else {
-    btnToggle.textContent = "Start PG 17";
+    btnToggle.textContent = `Start PG ${activeMajor}`;
     btnToggle.classList.remove("danger");
     btnToggle.classList.add("primary");
     if (btnSnippet) btnSnippet.hidden = true;
-    desc.textContent =
-      "Zero bytes downloaded until started. Enables local KinoDB and Postgrex SQL cells on 127.0.0.1:5432.";
+    if (pgClusters[activeMajor]?.exists) {
+      desc.textContent = `Existing PostgreSQL ${activeMajor} cluster found in /data/databases/postgres/${activeMajor}/main. Click Start PG ${activeMajor} to resume on 127.0.0.1:5432.`;
+    } else {
+      desc.textContent =
+        "Zero bytes downloaded until started. Enables local KinoDB and Postgrex SQL cells on 127.0.0.1:5432.";
+    }
   }
 }
 
 async function refreshPostgresUiState() {
   try {
     const st = await callHostRpc("postgresStatus");
-    pgAvailable = Boolean(st?.available);
-    pgRunning = Boolean(st?.running);
+    applyPostgresStatusToState(st);
   } catch {}
   renderPostgresControls();
+}
+
+function selectPostgresMajor(rawMajor) {
+  if (pgBusy || !livebookReady) return;
+  const target = parsePgMajor(rawMajor);
+  if (target === null) return;
+  if (pgAvailableMajors.length > 0 && !pgAvailableMajors.includes(target)) return;
+
+  if (pgRunning) {
+    const current = normalizePgMajor(pgRunningMajor, pgSelectedMajor);
+    if (target === current) {
+      pgPendingSwitchTo = null;
+    } else {
+      pgPendingSwitchTo = target;
+    }
+    renderPostgresControls();
+    return;
+  }
+
+  pgPendingSwitchTo = null;
+  pgSelectedMajor = target;
+  pgUserSelectedMajor = true;
+  renderPostgresControls();
+}
+
+async function executePostgresVersionSwitch({ migrate }) {
+  if (pgBusy || !pgRunning || pgPendingSwitchTo === null) return;
+  const fromMajor = normalizePgMajor(pgRunningMajor, pgSelectedMajor);
+  const toMajor = pgPendingSwitchTo;
+  if (fromMajor === toMajor) {
+    pgPendingSwitchTo = null;
+    renderPostgresControls();
+    return;
+  }
+
+  const targetExists = Boolean(pgClusters[toMajor]?.exists);
+  const mode = migrate ? "migrate" : targetExists ? "existing" : "fresh";
+  const dumperMajor = Math.max(fromMajor, toMajor);
+
+  pgBusy = true;
+  pgPendingSwitchTo = null;
+  renderPostgresControls();
+
+  const steps = migrate
+    ? [
+        `Mounting PostgreSQL ${fromMajor} and PostgreSQL ${toMajor}`,
+        `Dumping livemd database with PG ${dumperMajor} pg_dump`,
+        `Stopping PG ${fromMajor} and starting PG ${toMajor}`,
+        `Restoring livemd database into PostgreSQL ${toMajor}`,
+      ]
+    : [
+        `Mounting PostgreSQL ${toMajor} EROFS`,
+        `Stopping PostgreSQL ${fromMajor}`,
+        `Starting PostgreSQL ${toMajor} on 127.0.0.1:5432`,
+        `Preparing livemd database on PostgreSQL ${toMajor}`,
+      ];
+  showBusyOverlay(`Switching PostgreSQL ${fromMajor} to ${toMajor}`, steps, 0);
+
+  try {
+    let res;
+    if (tabRole === "host") {
+      res = await hostSwitchPostgresVersion({
+        fromMajor,
+        toMajor,
+        migrate,
+        mode,
+        onStep: (idx) => updateBusyOverlayStep(idx),
+      });
+    } else {
+      res = await callHostRpc("switchPostgresVersion", {
+        fromMajor,
+        toMajor,
+        migrate,
+        mode,
+      });
+      updateBusyOverlayStep(3);
+    }
+    applyPostgresStatusToState(res, { preserveManualSelection: false });
+    hideBusyOverlay();
+    showToast(
+      `Switched to PostgreSQL ${toMajor}`,
+      migrate
+        ? `Migrated livemd from PG ${fromMajor}. Previous cluster stays untouched as a backup.`
+        : `Running PostgreSQL ${toMajor} on 127.0.0.1:5432. Previous PG ${fromMajor} cluster stays untouched as a backup.`,
+      { accent: true, durationMs: 5000 }
+    );
+  } catch (err) {
+    hideBusyOverlay();
+    await refreshPostgresUiState();
+    showToast(`Could not switch to PostgreSQL ${toMajor}`, err?.message || String(err), {
+      durationMs: 6500,
+    });
+  } finally {
+    pgBusy = false;
+    renderPostgresControls();
+  }
 }
 
 async function togglePostgres() {
   if (pgBusy) return;
   pgBusy = true;
+  pgPendingSwitchTo = null;
   renderPostgresControls();
 
   if (pgRunning) {
+    const activeMajor = normalizePgMajor(pgRunningMajor, pgSelectedMajor);
     try {
-      await callHostRpc("stopPostgres");
+      const st = await callHostRpc("stopPostgres", { pgMajor: activeMajor });
+      applyPostgresStatusToState(st);
       pgRunning = false;
-      showToast("PostgreSQL 17 stopped", "Cluster state was synced cleanly to /data/databases/postgres.");
+      pgRunningMajor = null;
+      showToast(
+        `PostgreSQL ${activeMajor} stopped`,
+        `Cluster state was synced cleanly to /data/databases/postgres/${activeMajor}/main.`
+      );
     } catch (err) {
-      showToast("Could not stop PostgreSQL 17", err?.message || String(err), { durationMs: 5500 });
+      showToast(`Could not stop PostgreSQL ${activeMajor}`, err?.message || String(err), {
+        durationMs: 5500,
+      });
     } finally {
       pgBusy = false;
       renderPostgresControls();
@@ -5370,32 +6190,42 @@ async function togglePostgres() {
     return;
   }
 
+  const targetMajor = normalizePgMajor(pgSelectedMajor, DEFAULT_PG_MAJOR);
   const steps = [
-    "Mounting PostgreSQL 17 EROFS",
+    `Mounting PostgreSQL ${targetMajor} EROFS`,
     "Initializing database cluster",
-    "Starting PostgreSQL on 127.0.0.1:5432",
+    `Starting PostgreSQL ${targetMajor} on 127.0.0.1:5432`,
     "Creating livemd database",
   ];
-  showBusyOverlay("Starting PostgreSQL 17", steps, 0);
+  showBusyOverlay(`Starting PostgreSQL ${targetMajor}`, steps, 0);
   try {
+    let st;
     if (tabRole === "host") {
-      await hostStartPostgres({
+      st = await hostStartPostgres({
+        pgMajor: targetMajor,
         onStep: (idx) => updateBusyOverlayStep(idx),
       });
     } else {
-      await callHostRpc("startPostgres");
+      st = await callHostRpc("startPostgres", { pgMajor: targetMajor });
       updateBusyOverlayStep(3);
     }
+    applyPostgresStatusToState(st, { preserveManualSelection: false });
     pgRunning = true;
     pgAvailable = true;
     hideBusyOverlay();
-    showToast("PostgreSQL 17 ready", "Listening on 127.0.0.1:5432 (user postgres, database livemd).", {
-      accent: true,
-      durationMs: 4500,
-    });
+    showToast(
+      `PostgreSQL ${targetMajor} ready`,
+      "Listening on 127.0.0.1:5432 (user postgres, database livemd).",
+      {
+        accent: true,
+        durationMs: 4500,
+      }
+    );
   } catch (err) {
     hideBusyOverlay();
-    showToast("Could not start PostgreSQL 17", err?.message || String(err), { durationMs: 6500 });
+    showToast(`Could not start PostgreSQL ${targetMajor}`, err?.message || String(err), {
+      durationMs: 6500,
+    });
   } finally {
     pgBusy = false;
     renderPostgresControls();
@@ -5564,6 +6394,9 @@ async function wipePersonalDriveCompletely() {
   vmReady = false;
   livebookReady = false;
   pgRunning = false;
+  pgRunningMajor = null;
+  pgPendingSwitchTo = null;
+  pgServerVersion = "";
   await waitForVmStopBounded(oldVm, 15000);
   try {
     await resetDataDisk({ name: "livemd_drive", backend: "opfs" });
@@ -7261,18 +8094,40 @@ function initUI() {
   $("btn-mount-pick")?.addEventListener("click", () => void pickAndMountLocalFolder());
   $("btn-mount-unmount")?.addEventListener("click", () => void unmountLocalFolder(false));
 
-  // PostgreSQL 17 buttons (P1-6)
+  // PostgreSQL 17/18/19 version pills, toggle, switch, and KinoDB snippet
+  document.querySelectorAll("#seg-pg-major [data-pg-major]").forEach((btn) => {
+    btn.addEventListener("click", () => selectPostgresMajor(btn.dataset.pgMajor));
+  });
   $("btn-pg-toggle")?.addEventListener("click", () => void togglePostgres());
+  $("btn-pg-switch-migrate")?.addEventListener(
+    "click",
+    () => void executePostgresVersionSwitch({ migrate: true })
+  );
+  $("btn-pg-switch-direct")?.addEventListener(
+    "click",
+    () => void executePostgresVersionSwitch({ migrate: false })
+  );
+  $("btn-pg-switch-cancel")?.addEventListener("click", () => {
+    pgPendingSwitchTo = null;
+    renderPostgresControls();
+  });
   $("btn-pg-snippet")?.addEventListener("click", async () => {
-    const ok = await copyTextToClipboard(POSTGRES_KINODB_SNIPPET);
+    const activeMajor = pgRunning
+      ? normalizePgMajor(pgRunningMajor, pgSelectedMajor)
+      : normalizePgMajor(pgSelectedMajor, DEFAULT_PG_MAJOR);
+    const ok = await copyTextToClipboard(buildPostgresKinoDbSnippet(activeMajor));
     $("btn-pg-snippet").textContent = ok ? "Copied" : "Copy failed";
     setTimeout(() => {
       if ($("btn-pg-snippet")) $("btn-pg-snippet").textContent = "Copy KinoDB Cell";
     }, 1500);
     if (ok) {
-      showToast("KinoDB snippet copied", "Paste into an Elixir cell in Livebook to query 127.0.0.1:5432.", {
-        durationMs: 3500,
-      });
+      showToast(
+        "KinoDB snippet copied",
+        `Paste into an Elixir cell in Livebook to query PostgreSQL ${activeMajor} on 127.0.0.1:5432.`,
+        {
+          durationMs: 3500,
+        }
+      );
     }
   });
   renderPostgresControls();

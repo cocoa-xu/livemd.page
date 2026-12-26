@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
-  "description": "Run Livebook (.livemd), Elixir, Kino, Pythonx, and PostgreSQL 17 directly in your browser on WebAssembly Linux.",
+  "description": "Run Livebook (.livemd), Elixir, Kino, Pythonx, and PostgreSQL 17/18/19 directly in your browser on WebAssembly Linux.",
   "scripts": {
     "build": "node scripts/prepare_pages.mjs",
     "build:staging": "node scripts/prepare_pages.mjs && node scripts/build_dist.mjs --env staging",

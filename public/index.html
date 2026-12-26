@@ -4,20 +4,20 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>livemd.page, Run Livebook in Your Browser</title>
-  <meta name="description" content="Run Livebook (.livemd), Elixir, Kino, Pythonx, and PostgreSQL 17 directly in your browser on WebAssembly Linux with persistent local OPFS storage and encrypted WebRTC P2P sharing." />
+  <meta name="description" content="Run Livebook (.livemd), Elixir, Kino, Pythonx, and PostgreSQL 17/18/19 directly in your browser on WebAssembly Linux with persistent local OPFS storage and encrypted WebRTC P2P sharing." />
   <link rel="canonical" href="https://livemd.page/" />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="livemd.page" />
   <meta property="og:url" content="https://livemd.page/" />
   <meta property="og:title" content="livemd.page, Run Livebook in Your Browser" />
-  <meta property="og:description" content="Zero-install browser Livebook running real aarch64 Linux, OTP 29, Elixir 1.20, Kino, Pythonx 3.13, and PostgreSQL 17 locally via WebAssembly." />
+  <meta property="og:description" content="Zero-install browser Livebook running real aarch64 Linux, OTP 29, Elixir 1.20, Kino, Pythonx 3.13, and PostgreSQL 17/18/19 locally via WebAssembly." />
   <meta property="og:image" content="https://livemd.page/og-image.png" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
   <meta property="og:image:alt" content="livemd.page running Livebook in a browser tab on WebAssembly Linux" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="livemd.page, Run Livebook in Your Browser" />
-  <meta name="twitter:description" content="Zero-install browser Livebook with OTP 29, Elixir 1.20, Kino, Pythonx 3.13, PostgreSQL 17, and WebRTC P2P collaboration." />
+  <meta name="twitter:description" content="Zero-install browser Livebook with OTP 29, Elixir 1.20, Kino, Pythonx 3.13, PostgreSQL 17/18/19, and WebRTC P2P collaboration." />
   <meta name="twitter:image" content="https://livemd.page/og-image.png" />
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <link rel="preload" href="https://images.livemd.page/manifest.json" as="fetch" crossorigin="anonymous" />
@@ -100,7 +100,7 @@
             <img src="/favicon.svg" alt="" class="boot-logo" />
             <div>
               <h1>livemd.page</h1>
-              <p class="boot-sub">Livebook, Elixir 1.20, Kino, Pythonx, and PostgreSQL 17 running locally in your browser.</p>
+              <p class="boot-sub">Livebook, Elixir 1.20, Kino, Pythonx, and PostgreSQL 17/18/19 running locally in your browser.</p>
             </div>
           </div>
           <div class="boot-progress-row" id="boot-progress-row">
@@ -250,12 +250,28 @@
         <div class="setting-block" id="pg-block">
           <div class="setting-head">
             <div>
-              <div class="setting-title">PostgreSQL 17 (Opt-In Add-On)</div>
+              <div class="setting-title">PostgreSQL (Opt-In Add-On)</div>
               <div class="setting-desc" id="st-pg-desc">Zero bytes downloaded until started. Enables local KinoDB and Postgrex SQL cells on 127.0.0.1:5432.</div>
             </div>
-            <div class="inline-actions">
-              <button id="btn-pg-toggle" class="btn primary sm" type="button">Start PG 17</button>
-              <button id="btn-pg-snippet" class="btn sm" type="button" hidden>Copy KinoDB Cell</button>
+            <div class="pg-controls">
+              <div class="seg-tabs" id="seg-pg-major" role="group" aria-label="PostgreSQL major version">
+                <button class="seg-tab active" data-pg-major="19" type="button">19</button>
+                <button class="seg-tab" data-pg-major="18" type="button">18</button>
+                <button class="seg-tab" data-pg-major="17" type="button">17</button>
+              </div>
+              <div class="inline-actions">
+                <button id="btn-pg-toggle" class="btn primary sm" type="button">Start PG 19</button>
+                <button id="btn-pg-snippet" class="btn sm" type="button" hidden>Copy KinoDB Cell</button>
+              </div>
+            </div>
+          </div>
+          <div id="pg-switch-box" class="pg-switch-box" hidden>
+            <div class="setting-title" id="pg-switch-title">Switch PostgreSQL version</div>
+            <div class="setting-desc" id="pg-switch-desc">Your current cluster directory stays untouched as a backup.</div>
+            <div class="inline-actions" style="margin-top:8px;">
+              <button id="btn-pg-switch-migrate" class="btn primary sm" type="button">Migrate Data</button>
+              <button id="btn-pg-switch-direct" class="btn sm" type="button">Start Fresh</button>
+              <button id="btn-pg-switch-cancel" class="btn subtle sm" type="button">Cancel</button>
             </div>
           </div>
         </div>

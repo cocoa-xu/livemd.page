@@ -1273,13 +1273,13 @@ test("H2, H3, H4, M2, M5, M6, L1-L5: app.js runtime & failover correctness contr
   h2Ctx.syncPeerHostBridgeId("tab_a:2");
   assert.deepEqual(remounts, ["/sessions/abc123"]);
 
-  // H3: mountOpfsDrivesAfterPreboot & cold boot check ro=0 and Postgres scans wde/wdd/wdc for ro=1
+  // H3: mountOpfsDrivesAfterPreboot & cold boot check ro=0 and Postgres scans wdc..wdg for ro=1
   const postPrebootSrc = extractFunctionSource(appSrc, "async function mountOpfsDrivesAfterPreboot(");
   assert.ok(postPrebootSrc.includes('[ "$(cat /sys/block/wdc/ro 2>/dev/null)" = "0" ]'));
   assert.ok(postPrebootSrc.includes('[ "$(cat /sys/block/wdd/ro 2>/dev/null)" = "0" ]'));
   assert.ok(!postPrebootSrc.includes("|| mount /dev/wdc /data"));
   assert.ok(!postPrebootSrc.includes("|| mount /dev/wdd /home/user"));
-  assert.ok(appSrc.includes('for _d in wde wdd wdc; do'));
+  assert.ok(appSrc.includes('for _d in wdc wdd wde wdf wdg; do'));
   assert.ok(appSrc.includes('[ "$(cat "/sys/block/$_d/ro" 2>/dev/null)" = "1" ]'));
 
   // H4: createKernelWithOpfsRetry retries up to 2 times on OPFS disk lock contention
@@ -1394,6 +1394,7 @@ test("H2, H3, H4, M2, M5, M6, L1-L5: app.js runtime & failover correctness contr
   assert.equal(m5Ctx.getHostRpcTimeoutMs("importUrl"), 90_000);
   assert.equal(m5Ctx.getHostRpcTimeoutMs("exec"), 90_000);
   assert.equal(m5Ctx.getHostRpcTimeoutMs("startPostgres"), 90_000);
+  assert.equal(m5Ctx.getHostRpcTimeoutMs("switchPostgresVersion"), 180_000);
   assert.equal(m5Ctx.getHostRpcTimeoutMs("readTree"), 90_000);
   assert.equal(m5Ctx.getHostRpcTimeoutMs("writeFile", { bytes: new Uint8Array(1024) }), 45_000);
   assert.equal(m5Ctx.getHostRpcTimeoutMs("writeFile", { bytes: new Uint8Array(10 * 1048576) }), 150_000);
@@ -1646,4 +1647,331 @@ test("outer shell removes BYOK AI Assistant and light/dark theme toggle and upda
   assert.ok(appSrc.includes("Livebook v0.19.13"));
   assert.ok(appSrc.includes('localStorage.removeItem("livemd_ai_keys_v1")'));
   assert.ok(appSrc.includes('sessionStorage.removeItem("livemd_ai_keys_v1")'));
+});
+
+test("multi-version PostgreSQL (17/18/19): session.js manifest parsing, origin checks, and deterministic disk order", async () => {
+  const session = await import(pathToFileURL(path.join(PUBLIC_DIR, "session.js")).href);
+  assert.deepEqual([...session.SUPPORTED_PG_MAJORS], [17, 18, 19]);
+  assert.equal(session.DEFAULT_PG_MAJOR, 19);
+  assert.equal(session.parsePgMajor("19"), 19);
+  assert.equal(session.parsePgMajor(18), 18);
+  assert.equal(session.parsePgMajor(17), 17);
+  assert.equal(session.parsePgMajor(16), null);
+  assert.equal(session.parsePgMajor("20"), null);
+  assert.equal(session.normalizePgMajor("bad"), 19);
+
+  const allowedProd = ["https://images.livemd.page"];
+  const multiManifest = {
+    version: "0.3.1",
+    defaultPgMajor: 19,
+    images: {
+      debian: {
+        url: "https://images.livemd.page/releases/debian/13.7/debian.erofs",
+        sha256: "a".repeat(64),
+        bytes: 77791232,
+        identity: "distro erofs size=77791232",
+      },
+      runtime: {
+        url: "https://images.livemd.page/releases/runtime/0.3.1/livemd-runtime.erofs",
+        sha256: "b".repeat(64),
+        bytes: 61677568,
+      },
+      postgres: {
+        url: "https://images.livemd.page/releases/postgres/0.3.1/postgres-17.erofs",
+        sha256: "1".repeat(64),
+        bytes: 30949376,
+      },
+      postgres18: {
+        url: "https://images.livemd.page/releases/postgres/0.3.1/postgres-18.erofs",
+        sha256: "8".repeat(64),
+        bytes: 31309824,
+      },
+      postgres19: {
+        url: "https://images.livemd.page/releases/postgres/0.3.1/postgres-19.erofs",
+        sha256: "9".repeat(64),
+        bytes: 31584256,
+      },
+    },
+    preboot: {
+      hasPostgresSlot: true,
+      postgresVersions: [17, 18, 19],
+      defaultPgMajor: 19,
+    },
+  };
+
+  assert.equal(session.validateManifestOrigins(multiManifest, allowedProd).ok, true);
+  assert.equal(session.getManifestDefaultPgMajor(multiManifest), 19);
+
+  // Reject cross-origin tampering on postgres18 and postgres19 URLs
+  for (const field of ["postgres18", "postgres19"]) {
+    const tampered = structuredClone(multiManifest);
+    tampered.images[field].url = `https://evil.example/${field}.erofs`;
+    assert.equal(session.validateManifestOrigins(tampered, allowedProd).ok, false);
+  }
+
+  // Preboot restore attaches all 3 PG disks in fixed deterministic order [17, 18, 19] -> wde, wdf, wdg
+  const prebootSlots = session.getManifestPostgresSlots(multiManifest, { restoreSnap: { kind: "opfs" } });
+  assert.deepEqual(
+    prebootSlots.map((s) => [s.major, s.device, s.imageKey]),
+    [
+      [17, "/dev/wde", "postgres"],
+      [18, "/dev/wdf", "postgres18"],
+      [19, "/dev/wdg", "postgres19"],
+    ]
+  );
+
+  // Legacy 5-disk preboot snapshot (hasPostgresSlot: true, no postgresVersions) only attaches PG 17
+  const legacyPreboot = structuredClone(multiManifest);
+  delete legacyPreboot.preboot.postgresVersions;
+  const legacySlots = session.getManifestPostgresSlots(legacyPreboot, { restoreSnap: { kind: "opfs" } });
+  assert.deepEqual(
+    legacySlots.map((s) => s.major),
+    [17]
+  );
+
+  // Non-contiguous manifest (postgres19 present without postgres18) stops before the gap
+  const gapped = structuredClone(multiManifest);
+  delete gapped.images.postgres18;
+  assert.deepEqual(
+    session.getManifestPostgresSlots(gapped, { restoreSnap: null }).map((s) => s.major),
+    [17]
+  );
+
+  // buildKernelOptions attaches 3 lazyOpen read-only disks in [17, 18, 19] order and tracks activeVmPostgresMajors
+  const buildOptsSrc = extractFunctionSource(appSrc, "function buildKernelOptions(");
+  const ctx = {
+    configuredWispUrl: "wss://wisp.livemd.page/",
+    configuredMac: "02:4c:69:76:65:01",
+    configuredDriveGiB: 8,
+    activeVmHasPostgresSlot: false,
+    activeVmPostgresMajors: [],
+    getManifestPostgresSlots: session.getManifestPostgresSlots,
+    RUNTIME_CONFIG: { fetchRoutes: undefined },
+    setBootHeadline: () => {},
+    Number,
+    Boolean,
+  };
+  vm.runInNewContext(buildOptsSrc, ctx);
+
+  const kOpts = ctx.buildKernelOptions({
+    manifest: multiManifest,
+    cpus: 8,
+    restoreSnap: { kind: "opfs" },
+  });
+  assert.equal(kOpts.disks.length, 6); // runtime + system + drive + pg17 + pg18 + pg19
+  assert.equal(kOpts.disks[3].url, multiManifest.images.postgres.url);
+  assert.equal(kOpts.disks[3].lazyOpen, true);
+  assert.equal(kOpts.disks[3].size, 30949376);
+  assert.equal(kOpts.disks[4].url, multiManifest.images.postgres18.url);
+  assert.equal(kOpts.disks[4].lazyOpen, true);
+  assert.equal(kOpts.disks[4].size, 31309824);
+  assert.equal(kOpts.disks[5].url, multiManifest.images.postgres19.url);
+  assert.equal(kOpts.disks[5].lazyOpen, true);
+  assert.equal(kOpts.disks[5].size, 31584256);
+  assert.deepEqual([...ctx.activeVmPostgresMajors], [17, 18, 19]);
+  assert.equal(ctx.activeVmHasPostgresSlot, true);
+
+  // Resumed saved session with explicit includePostgresMajors: [17] honors exact slot count
+  const savedOnePg = ctx.buildKernelOptions({
+    manifest: multiManifest,
+    cpus: 8,
+    restoreSnap: { kind: "saved" },
+    includePostgres: true,
+    includePostgresMajors: [17],
+  });
+  assert.equal(savedOnePg.disks.length, 4);
+  assert.deepEqual([...ctx.activeVmPostgresMajors], [17]);
+});
+
+test("multi-version PostgreSQL (17/18/19): legacy PG 17 auto-detection, version switching, pg_dump max(from,to), and rollback", async () => {
+  const session = await import(pathToFileURL(path.join(PUBLIC_DIR, "session.js")).href);
+  const parseSrc = extractFunctionSource(appSrc, "function parsePostgresStatusOutput(");
+  const applySrc = extractFunctionSource(appSrc, "function applyPostgresStatusToState(");
+  const guardSrc = extractFunctionSource(appSrc, "function buildPgSymlinkGuardSh(");
+  const mountSrc = extractFunctionSource(appSrc, "function buildEnsurePgMountSh(");
+  const stopSrc = extractFunctionSource(appSrc, "function buildPgStopMajorSh(");
+  const stopOthersSrc = extractFunctionSource(appSrc, "function buildStopOtherPgMajorsSh(");
+  const statusSrc = extractFunctionSource(appSrc, "async function hostPostgresStatus(");
+  const startSrc = extractFunctionSource(appSrc, "async function hostStartPostgres(");
+  const stopPgSrc = extractFunctionSource(appSrc, "async function hostStopPostgres(");
+  const switchSrc = extractFunctionSource(appSrc, "async function hostSwitchPostgresVersion(");
+  const shQuoteSrc = extractFunctionSource(appSrc, "function shQuote(");
+  const snippetSrc = extractFunctionSource(appSrc, "function buildPostgresKinoDbSnippet(");
+
+  const execLog = [];
+  let mockStatusStdout = [
+    "PG_CLUSTER_17=1:40960000",
+    "PG_CLUSTER_18=0:0",
+    "PG_CLUSTER_19=0:0",
+    "PG_AVAIL=1",
+    "PG_AVAIL_MAJORS= 17 18 19",
+    "PG_RUN=0",
+    "PG_ACTIVE_MAJOR=",
+    "PG_VERSION=",
+  ].join("\n");
+  let failRestoreOnce = false;
+
+  const ctx = {
+    SUPPORTED_PG_MAJORS: session.SUPPORTED_PG_MAJORS,
+    DEFAULT_PG_MAJOR: session.DEFAULT_PG_MAJOR,
+    PG_MAJOR_CONFIG: session.PG_MAJOR_CONFIG,
+    parsePgMajor: session.parsePgMajor,
+    normalizePgMajor: session.normalizePgMajor,
+    getManifestDefaultPgMajor: session.getManifestDefaultPgMajor,
+    DETECT_POSTGRES_DEVS_SH: "PG17_DEV=/dev/wde; PG18_DEV=/dev/wdf; PG19_DEV=/dev/wdg\n",
+    activeManifest: { defaultPgMajor: 19 },
+    pgAvailable: false,
+    pgRunning: false,
+    pgAvailableMajors: [],
+    pgSelectedMajor: 19,
+    pgRunningMajor: null,
+    pgServerVersion: "",
+    pgClusters: { 17: { exists: false, sizeBytes: 0 }, 18: { exists: false, sizeBytes: 0 }, 19: { exists: false, sizeBytes: 0 } },
+    pgUserSelectedMajor: false,
+    vmReady: true,
+    vm: {
+      exec: async (bin, argv) => {
+        const script = argv?.[1] || "";
+        execLog.push({ bin, script });
+        if (script.includes("PG_AVAIL_MAJORS=")) {
+          return { exitCode: 0, stdout: mockStatusStdout, stderr: "" };
+        }
+        if (script.includes("mktemp /tmp/livemd_pg_migrate.XXXXXX")) {
+          return { exitCode: 0, stdout: "DUMP_FILE=/tmp/livemd_pg_migrate.abc123\n", stderr: "" };
+        }
+        if (failRestoreOnce && script.includes("ON_ERROR_STOP=1")) {
+          failRestoreOnce = false;
+          return { exitCode: 1, stdout: "", stderr: "ERROR: syntax error during restore" };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    },
+    Array,
+    Set,
+    Math,
+    Number,
+    Boolean,
+    String,
+    RegExp,
+    Error,
+  };
+
+  vm.runInNewContext(
+    [
+      shQuoteSrc,
+      snippetSrc,
+      guardSrc,
+      mountSrc,
+      stopSrc,
+      stopOthersSrc,
+      parseSrc,
+      applySrc,
+      statusSrc,
+      startSrc,
+      stopPgSrc,
+      switchSrc,
+    ].join("\n"),
+    ctx
+  );
+
+  // 1. Legacy PG 17 user auto-detection vs brand-new PG 19 default
+  const legacyParsed = ctx.parsePostgresStatusOutput(mockStatusStdout);
+  assert.equal(legacyParsed.defaultMajor, 17, "Legacy PG 17 cluster should auto-select PG 17");
+  assert.deepEqual([...legacyParsed.availableMajors], [17, 18, 19]);
+  assert.equal(legacyParsed.clusters[17].exists, true);
+
+  const brandNewParsed = ctx.parsePostgresStatusOutput(
+    [
+      "PG_CLUSTER_17=0:0",
+      "PG_CLUSTER_18=0:0",
+      "PG_CLUSTER_19=0:0",
+      "PG_AVAIL=1",
+      "PG_AVAIL_MAJORS= 17 18 19",
+      "PG_RUN=0",
+      "PG_ACTIVE_MAJOR=",
+      "PG_VERSION=",
+    ].join("\n")
+  );
+  assert.equal(brandNewParsed.defaultMajor, 19, "Brand-new user should default to PG 19");
+
+  // 2. Symlink security guard blocks symlinked data dirs & untrusted /opt/postgres symlink while allowing root-owned /opt/postgres -> /opt/postgres-19
+  const guardSh = ctx.buildPgSymlinkGuardSh(19);
+  assert.ok(guardSh.includes('[ -L "/data/databases/postgres/19" ]'));
+  assert.ok(guardSh.includes('[ -L "/data/databases/postgres/19/main" ]'));
+  assert.ok(guardSh.includes("0:/opt/postgres-17|0:/opt/postgres-18|0:/opt/postgres-19"));
+
+  // 3. Logical migration 17 -> 19 uses Math.max(17, 19) = PG 19 pg_dump, restores with ON_ERROR_STOP=1, leaves PG 17 data dir untouched
+  mockStatusStdout = [
+    "PG_CLUSTER_17=1:40960000",
+    "PG_CLUSTER_18=0:0",
+    "PG_CLUSTER_19=0:0",
+    "PG_AVAIL=1",
+    "PG_AVAIL_MAJORS= 17 18 19",
+    "PG_RUN=1",
+    "PG_ACTIVE_MAJOR=17",
+    "PG_VERSION=17.12",
+  ].join("\n");
+  execLog.length = 0;
+  const upSteps = [];
+  const upRes = await ctx.hostSwitchPostgresVersion({
+    fromMajor: 17,
+    toMajor: 19,
+    migrate: true,
+    onStep: (s) => upSteps.push(s),
+  });
+  assert.deepEqual(upSteps, [0, 1, 2, 3]);
+  assert.equal(upRes.migrated, true);
+  assert.equal(upRes.fromMajor, 17);
+  assert.equal(upRes.toMajor, 19);
+  const dumpCall17To19 = execLog.find((c) => c.script.includes("pg_dump"));
+  assert.ok(dumpCall17To19, "Expected pg_dump call during logical migration");
+  assert.ok(dumpCall17To19.script.includes('DUMPER_BIN="/opt/postgres-19/bin/pg_dump"'));
+  const restoreCall17To19 = execLog.find((c) => c.script.includes("ON_ERROR_STOP=1"));
+  assert.ok(restoreCall17To19, "Expected psql -v ON_ERROR_STOP=1 restore call");
+  assert.ok(restoreCall17To19.script.includes('DST_ROOT="/opt/postgres-19"'));
+  assert.equal(
+    execLog.some((c) => c.script.includes("rm -rf /data/databases/postgres/17")),
+    false,
+    "Migration must never delete source PG 17 data directory"
+  );
+
+  // 4. Downgrade migration 19 -> 18 still uses Math.max(19, 18) = PG 19 pg_dump
+  execLog.length = 0;
+  await ctx.hostSwitchPostgresVersion({ fromMajor: 19, toMajor: 18, migrate: true });
+  const dumpCall19To18 = execLog.find((c) => c.script.includes("pg_dump"));
+  assert.ok(dumpCall19To18.script.includes('DUMPER_BIN="/opt/postgres-19/bin/pg_dump"'));
+
+  // 5. Direct switch (migrate: false) skips pg_dump completely
+  execLog.length = 0;
+  const directRes = await ctx.hostSwitchPostgresVersion({ fromMajor: 19, toMajor: 17, migrate: false });
+  assert.equal(directRes.migrated, false);
+  assert.equal(directRes.mode, "existing");
+  assert.equal(execLog.some((c) => c.script.includes("pg_dump")), false);
+
+  // 6. Rollback automatically restarts source PG 17 if restore into PG 19 fails
+  execLog.length = 0;
+  failRestoreOnce = true;
+  await assert.rejects(
+    () => ctx.hostSwitchPostgresVersion({ fromMajor: 17, toMajor: 19, migrate: true }),
+    /restored PostgreSQL 17/
+  );
+  const rollbackCall = execLog.find((c) => c.script.includes('"/data/databases/postgres/17/main" || true'));
+  assert.ok(rollbackCall, "Failed migration after stopping source must restart source PG 17");
+
+  // 7. Dynamic KinoDB snippet reflects selected major version
+  assert.ok(ctx.buildPostgresKinoDbSnippet(19).includes("Local PostgreSQL 19"));
+  assert.ok(ctx.buildPostgresKinoDbSnippet(18).includes("Local PostgreSQL 18"));
+
+  // 8. UI stays strictly inside #pg-block in Settings modal with ZERO new topbar buttons
+  const topbarHtml = indexHtml.slice(indexHtml.indexOf("<header id=\"topbar\""), indexHtml.indexOf("</header>"));
+  assert.equal(topbarHtml.includes("pg-"), false, "Topbar must contain ZERO PostgreSQL buttons");
+  const pgBlockStart = indexHtml.indexOf('id="pg-block"');
+  const pgBlockSlice = indexHtml.slice(pgBlockStart, indexHtml.indexOf('id="seg-cpus"', pgBlockStart));
+  assert.ok(pgBlockSlice.includes("PostgreSQL (Opt-In Add-On)"));
+  assert.ok(pgBlockSlice.includes('id="seg-pg-major"'));
+  assert.ok(pgBlockSlice.includes('data-pg-major="19"'));
+  assert.ok(pgBlockSlice.includes('data-pg-major="18"'));
+  assert.ok(pgBlockSlice.includes('data-pg-major="17"'));
+  assert.ok(pgBlockSlice.includes('id="btn-pg-toggle"'));
+  assert.ok(pgBlockSlice.includes('id="btn-pg-snippet"'));
 });

@@ -19,6 +19,117 @@ const PREBOOT_CACHE_NAME = "livemd_preboot_v1";
 
 export const PREBOOT_DEFAULT_MAC = "02:4c:69:76:65:01";
 
+export const SUPPORTED_PG_MAJORS = Object.freeze([17, 18, 19]);
+export const DEFAULT_PG_MAJOR = 19;
+
+export const PG_MAJOR_CONFIG = Object.freeze({
+  17: Object.freeze({
+    major: 17,
+    imageKey: "postgres",
+    device: "/dev/wde",
+    mountDir: "/opt/postgres-17",
+    dataDir: "/data/databases/postgres/17/main",
+  }),
+  18: Object.freeze({
+    major: 18,
+    imageKey: "postgres18",
+    device: "/dev/wdf",
+    mountDir: "/opt/postgres-18",
+    dataDir: "/data/databases/postgres/18/main",
+  }),
+  19: Object.freeze({
+    major: 19,
+    imageKey: "postgres19",
+    device: "/dev/wdg",
+    mountDir: "/opt/postgres-19",
+    dataDir: "/data/databases/postgres/19/main",
+  }),
+});
+
+export function parsePgMajor(raw) {
+  if (raw === null || raw === undefined || raw === "") return null;
+  const n = typeof raw === "number" ? raw : Number(String(raw).trim());
+  if (!Number.isInteger(n)) return null;
+  return SUPPORTED_PG_MAJORS.includes(n) ? n : null;
+}
+
+export function normalizePgMajor(raw, fallback = DEFAULT_PG_MAJOR) {
+  const parsed = parsePgMajor(raw);
+  if (parsed !== null) return parsed;
+  return parsePgMajor(fallback) ?? DEFAULT_PG_MAJOR;
+}
+
+/**
+ * Resolve PostgreSQL lazy EROFS disk slots from a manifest in fixed deterministic
+ * order [17, 18, 19] (/dev/wde, /dev/wdf, /dev/wdg), preserving strict slot-count
+ * compatibility for preboot snapshots, resumed sessions, and cold boots.
+ */
+export function getManifestPostgresSlots(
+  manifest,
+  { restoreSnap = null, includePostgres = undefined, includePostgresMajors = undefined } = {}
+) {
+  const images = manifest?.images || {};
+  const available = [];
+  for (const major of SUPPORTED_PG_MAJORS) {
+    const cfg = PG_MAJOR_CONFIG[major];
+    const image = images[cfg.imageKey];
+    if (!image || typeof image.url !== "string" || !image.url.trim()) {
+      break;
+    }
+    available.push({ ...cfg, image });
+  }
+  if (available.length === 0) return [];
+  if (includePostgres === false) return [];
+
+  if (Array.isArray(includePostgresMajors)) {
+    const wanted = new Set(includePostgresMajors.map((m) => parsePgMajor(m)).filter((m) => m !== null));
+    const selected = [];
+    for (const slot of available) {
+      if (!wanted.has(slot.major)) break;
+      selected.push(slot);
+    }
+    return selected;
+  }
+
+  if (includePostgres === true) {
+    return available;
+  }
+
+  if (!restoreSnap) {
+    return available;
+  }
+
+  const pb = manifest?.preboot;
+  if (Array.isArray(pb?.postgresVersions)) {
+    const wanted = new Set(pb.postgresVersions.map((m) => parsePgMajor(m)).filter((m) => m !== null));
+    const selected = [];
+    for (const slot of available) {
+      if (!wanted.has(slot.major)) break;
+      selected.push(slot);
+    }
+    return selected;
+  }
+
+  if (pb?.hasPostgresSlot === true) {
+    return available[0]?.major === 17 ? [available[0]] : [];
+  }
+
+  return [];
+}
+
+export function getManifestDefaultPgMajor(manifest) {
+  const slots = getManifestPostgresSlots(manifest, { restoreSnap: null });
+  const declared =
+    parsePgMajor(manifest?.defaultPgMajor) ?? parsePgMajor(manifest?.preboot?.defaultPgMajor);
+  if (declared !== null && (slots.length === 0 || slots.some((s) => s.major === declared))) {
+    return declared;
+  }
+  if (slots.length > 0) {
+    return slots[slots.length - 1].major;
+  }
+  return DEFAULT_PG_MAJOR;
+}
+
 let zstdWorkerReqId = 1;
 
 /**
@@ -736,6 +847,8 @@ export function validateManifestOrigins(manifest, allowedOrigins) {
     ["images.debian.url", manifest.images?.debian?.url],
     ["images.runtime.url", manifest.images?.runtime?.url],
     ["images.postgres.url", manifest.images?.postgres?.url],
+    ["images.postgres18.url", manifest.images?.postgres18?.url],
+    ["images.postgres19.url", manifest.images?.postgres19?.url],
     ["kernels.smp.url", manifest.kernels?.smp?.url],
     ["kernels.smp.brUrl", manifest.kernels?.smp?.brUrl],
     ["kernels.smp.gzUrl", manifest.kernels?.smp?.gzUrl],
