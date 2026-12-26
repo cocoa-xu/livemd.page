@@ -6498,6 +6498,35 @@ async function attachPtyToTab(tab) {
   }
 }
 
+const OSC52_MAX_B64_LEN = 87384; // base64 of 64 KiB
+const OSC52_MAX_BYTES = 65536;
+const OSC52_SELECTION_RE = /^[cp]*$/;
+const OSC52_BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+
+function handleOsc52Clipboard(data, isTerminalActive) {
+  if (typeof data !== "string") return true;
+  const sep = data.indexOf(";");
+  if (sep === -1) return true;
+  const selection = data.slice(0, sep);
+  const payload = data.slice(sep + 1);
+  if (!payload || payload === "?") return true;
+  if (!OSC52_SELECTION_RE.test(selection)) return true;
+  if (payload.length > OSC52_MAX_B64_LEN || !OSC52_BASE64_RE.test(payload)) return true;
+  if (document.visibilityState === "hidden" || typeof document.hasFocus !== "function" || !document.hasFocus()) {
+    return true;
+  }
+  if (typeof isTerminalActive === "function" && !isTerminalActive()) return true;
+  try {
+    const bin = atob(payload);
+    if (bin.length > OSC52_MAX_BYTES) return true;
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+    const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+    Promise.resolve(navigator.clipboard?.writeText?.(text)).catch(() => {});
+  } catch {}
+  return true;
+}
+
 async function createTerminalTab(kind = "bash") {
   if (tabRole === "p2p-guest") return null;
   try {
@@ -6559,6 +6588,17 @@ async function createTerminalTab(kind = "bash") {
   renderTerminalTabs();
 
   term.open(paneEl);
+  if (typeof term.parser?.registerOscHandler === "function") {
+    term.parser.registerOscHandler(52, (data) =>
+      handleOsc52Clipboard(data, () => {
+        if (tab.closed || $("term-drawer")?.hidden || activeTermTabId !== tab.id) return false;
+        if (paneEl.clientWidth <= 0 || paneEl.clientHeight <= 0) return false;
+        const activeEl = document.activeElement;
+        if (!activeEl) return false;
+        return activeEl === term.textarea || paneEl.contains(activeEl);
+      })
+    );
+  }
   try { fitAddon.fit(); } catch {}
 
   await attachPtyToTab(tab);
