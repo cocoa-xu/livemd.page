@@ -21,6 +21,8 @@ const EXCLUDED_UNKERNEL_FILES = new Set([
   "kwvk-naga.wasm",
   "virgl.wasm",
   "virgl.mjs",
+  "unkernel-up.wasm",
+  "unkernel-smp.wasm",
 ]);
 
 function shouldCopyUnkernelEntry(srcPath) {
